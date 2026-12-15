@@ -9,31 +9,30 @@ on:
       - "SPEC.md"
       - "README.md"
       - "Makefile"
-      - ".github/workflows/go.yml"
+      - ".github/workflows/*.yml"
   pull_request:
     paths: *go-paths
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - go: "1.22.x"
+            target: go-test
+          - go: stable
+            target: go-check
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: go/go.mod
+      - run: make ${{ matrix.target }}
 
-      - name: install staticcheck
-        run: make go-tools
-
-      - name: go vet
-        run: make go-vet
-
-      - name: gofmt (must produce no output)
-        run: make go-fmt
-
-      - name: staticcheck
-        run: make go-staticcheck
-
-      - name: go test
-        run: make go-test
+  vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make vectors-check

@@ -1,0 +1,34 @@
+{
+  "name": "integral_nanoseconds",
+  "description": "Do not round an already integral odd result above 2^52 ns upward.",
+  "phases": [
+    {
+      "params": {
+        "initial_rt_ms": 4503599628,
+        "max_interval_ms": null,
+        "max_retries": null,
+        "max_duration_ms": null
+      },
+      "jitter": [
+        2.220446049250313e-16,
+        0.0
+      ],
+      "expected": [
+        {
+          "kind": "wait",
+          "rt_ns": 4503599628000001,
+          "retries": 1,
+          "last_rt_ns": 4503599628000001,
+          "elapsed_ns": 4503599628000001
+        },
+        {
+          "kind": "wait",
+          "rt_ns": 9007199256000002,
+          "retries": 2,
+          "last_rt_ns": 9007199256000002,
+          "elapsed_ns": 13510798884000003
+        }
+      ]
+    }
+  ]
+}

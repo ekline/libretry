@@ -9,7 +9,7 @@ on:
       - "SPEC.md"
       - "README.md"
       - "Makefile"
-      - ".github/workflows/rust.yml"
+      - ".github/workflows/*.yml"
   pull_request:
     paths: *rust-paths
 
@@ -18,28 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - run: make rust-check
 
-      - name: cargo fmt --check
-        run: make rust-fmt
-
-      - name: cargo clippy (default features)
-        run: make rust-clippy
-
-      - name: cargo clippy (rand feature)
-        run: make rust-clippy-rand
-
-      - name: cargo clippy (cli feature)
-        run: make rust-clippy-cli
-
-      - name: cargo test (default features)
-        run: make rust-test
-
-      - name: cargo test (rand feature)
-        run: make rust-test-rand
-
-      - name: cargo test (cli feature)
-        run: make rust-test-cli
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.70.0
+      - run: make rust-lib-check

@@ -1,199 +1,207 @@
 // Copyright (c) 2026 Erik Kline
 // SPDX-License-Identifier: MIT
 
-//! Unit-style tests for the public API, mirroring go/retry_test.go.
+//! Public API and arithmetic boundary tests.
 
 use core::time::Duration;
 use libretry::{compute, FixedJitter, JitterSource, Params, State, Step, Termination};
 
-fn ms(n: u64) -> Duration {
+const fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-fn base_params() -> Params {
-    Params {
-        initial_rt: ms(1000),
-        max_interval: None,
-        max_retries: None,
-        max_duration: None,
-    }
-}
-
-#[test]
-fn first_call_uses_initial_rt() {
-    let params = base_params();
-    let mut jitter = FixedJitter::new(vec![0.0]);
-    let step = compute(&params, State::default(), &mut jitter);
-    match step {
+fn wait(params: Params, prev: State, jitter: f64) -> State {
+    match compute(&params, prev, &mut || jitter) {
         Step::Wait { rt, state } => {
-            assert_eq!(rt, ms(1000));
-            assert_eq!(state.retries, 1);
+            assert_eq!(rt, state.last_rt);
+            state
         }
-        Step::GiveUp { .. } => panic!("expected Wait, got {step:?}"),
+        other => panic!("expected Wait, got {other:?}"),
     }
 }
 
+fn jittered(base: Duration, jitter: f64) -> Duration {
+    wait(Params::new(base), State::default(), jitter).last_rt
+}
+
 #[test]
-fn doubling_without_cap() {
-    let params = base_params();
-    let mut jitter = FixedJitter::new(vec![0.0, 0.0, 0.0, 0.0]);
+fn doubling_and_rekey_mid_sequence() {
+    let params = Params::new(ms(1000));
     let mut state = State::default();
     for want in [ms(1000), ms(2000), ms(4000), ms(8000)] {
-        match compute(&params, state, &mut jitter) {
-            Step::Wait { rt, state: s } => {
-                assert_eq!(rt, want);
-                state = s;
-            }
-            other => panic!("expected Wait, got {other:?}"),
+        state = wait(params, state, 0.0);
+        assert_eq!(state.last_rt, want);
+    }
+    let capped = params.with_max_interval(ms(3000));
+    for _ in 0..2 {
+        state = wait(capped, state, 0.0);
+        assert_eq!(state.last_rt, ms(3000));
+    }
+}
+
+#[test]
+fn interval_cap_skips_initial_base_and_precedes_jitter() {
+    let params = Params::new(ms(1000)).with_max_interval(ms(500));
+    let first = wait(params, State::default(), 0.1);
+    assert_eq!(first.last_rt, ms(1100));
+    assert_eq!(wait(params, first, 0.1).last_rt, ms(550));
+}
+
+#[test]
+fn zero_timeout_is_absorbing_not_a_restart() {
+    let params = Params::new(ms(1000));
+    for j in [-1.5, -1.0, f64::NEG_INFINITY] {
+        let first = wait(params, State::default(), j);
+        assert_eq!(first.last_rt, Duration::ZERO);
+        assert_eq!(first.elapsed, Duration::ZERO);
+        for next in [0.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(wait(params, first, next).last_rt, Duration::ZERO);
         }
     }
 }
 
 #[test]
-fn max_interval_caps() {
-    let mut params = base_params();
-    params.max_interval = Some(ms(3000));
-    let mut jitter = FixedJitter::new(vec![0.0, 0.0, 0.0, 0.0]);
-    let mut state = State::default();
-    for want in [ms(1000), ms(2000), ms(3000), ms(3000)] {
-        match compute(&params, state, &mut jitter) {
-            Step::Wait { rt, state: s } => {
-                assert_eq!(rt, want);
-                state = s;
-            }
-            other => panic!("expected Wait, got {other:?}"),
+fn zero_and_nan_preserve_every_nanosecond() {
+    for base in [
+        Duration::from_nanos((1 << 52) + 1),
+        Duration::from_nanos((1 << 53) + 1),
+        Duration::new(u64::MAX, 123_456_789),
+        Duration::MAX,
+    ] {
+        for j in [0.0, -0.0, f64::NAN] {
+            assert_eq!(jittered(base, j), base);
         }
     }
 }
 
 #[test]
-fn first_call_detection_uses_retries_not_last_rt() {
-    // A caller resuming from a checkpointed state with retries > 0 (even
-    // if last_rt happens to be zero) must NOT be treated as a first call.
-    let params = base_params();
+fn jitter_rounds_to_nearest_nanosecond_with_ties_up() {
+    let ns = Duration::from_nanos;
+    assert_eq!(jittered(ns(1), -0.75), ns(0));
+    assert_eq!(jittered(ns(1), -0.5), ns(1));
+    assert_eq!(jittered(ns(1), 0.5), ns(2));
+    assert_eq!(jittered(ns(1), 0.75), ns(2));
+    // 5 + 5 * -0.9 is exactly 0.5; 5 * (1 - 0.9) is just below it.
+    assert_eq!(jittered(ns(5), -0.9), ns(1));
+    // At this magnitude, adding 0.5 would round an odd integer up to even.
+    assert_eq!(jittered(ns(1 << 52), f64::EPSILON), ns((1 << 52) + 1));
+}
+
+#[test]
+fn jitter_uses_the_full_duration_range() {
+    let wide = Duration::from_secs(1 << 40);
+    assert_eq!(jittered(wide, 0.5), wide + wide / 2);
+    assert_eq!(jittered(wide, -0.5), wide / 2);
+    for j in [1.0, f64::MAX, f64::INFINITY] {
+        assert_eq!(jittered(Duration::from_secs(1 << 63), j), Duration::MAX);
+    }
+}
+
+#[test]
+fn zero_retry_budget_still_consumes_jitter_and_records_candidate() {
+    let params = Params::new(ms(1000)).with_max_retries(0);
+    let mut calls = 0;
+    let step = compute(&params, State::default(), &mut || {
+        calls += 1;
+        0.25
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(
+        step,
+        Step::GiveUp {
+            reason: Termination::MaxRetries,
+            state: State {
+                retries: 1,
+                last_rt: ms(1250),
+                elapsed: ms(1250)
+            },
+        }
+    );
+}
+
+#[test]
+fn duration_budget_includes_the_candidate_and_allows_equality() {
+    let params = Params::new(ms(1000)).with_max_duration(ms(3000));
+    let first = wait(params, State::default(), 0.0);
+    let second = wait(params, first, 0.0);
+    assert_eq!(second.elapsed, ms(3000));
+    assert_eq!(
+        compute(&params, second, &mut || 0.0),
+        Step::GiveUp {
+            reason: Termination::MaxDuration,
+            state: State {
+                retries: 3,
+                last_rt: ms(4000),
+                elapsed: ms(7000)
+            },
+        }
+    );
+}
+
+#[test]
+fn first_timeout_can_exceed_duration_budget() {
+    let params = Params::new(ms(1000)).with_max_duration(ms(500));
+    assert!(matches!(
+        compute(&params, State::default(), &mut || 0.0),
+        Step::GiveUp {
+            reason: Termination::MaxDuration,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn maximum_budgets_distinguish_equality_from_overflow() {
+    let unbounded = Params::new(ms(1));
+    let duration_only = unbounded.with_max_duration(Duration::MAX);
+    let both = duration_only.with_max_retries(u64::MAX);
     let prev = State {
-        retries: 1,
-        last_rt: Duration::ZERO,
-        elapsed: ms(1000),
+        retries: u64::MAX - 1,
+        last_rt: ms(1),
+        elapsed: Duration::MAX - ms(2),
     };
-    let mut jitter = FixedJitter::new(vec![0.0]);
-    match compute(&params, prev, &mut jitter) {
-        Step::Wait { rt, .. } => assert_eq!(rt, Duration::ZERO),
-        other => panic!("expected Wait, got {other:?}"),
-    }
-}
+    let at_limit = wait(both, prev, 0.0);
+    assert_eq!(at_limit.retries, u64::MAX);
+    assert_eq!(at_limit.elapsed, Duration::MAX);
 
-#[test]
-fn jitter_positive() {
-    let params = base_params();
-    let mut jitter = FixedJitter::new(vec![0.1]);
-    match compute(&params, State::default(), &mut jitter) {
-        Step::Wait { rt, .. } => assert_eq!(rt, ms(1100)),
-        other => panic!("expected Wait, got {other:?}"),
-    }
-}
-
-#[test]
-fn jitter_negative_saturates_to_zero() {
-    let params = base_params();
-    let mut jitter = FixedJitter::new(vec![-1.5]);
-    match compute(&params, State::default(), &mut jitter) {
-        Step::Wait { rt, state } => {
-            assert_eq!(rt, Duration::ZERO);
-            assert_eq!(state.elapsed, Duration::ZERO);
+    let saturated = State {
+        last_rt: ms(4),
+        ..at_limit
+    };
+    assert_eq!(wait(unbounded, at_limit, 0.0), saturated);
+    assert_eq!(
+        compute(&duration_only, at_limit, &mut || 0.0),
+        Step::GiveUp {
+            reason: Termination::MaxDuration,
+            state: saturated
         }
-        other => panic!("expected Wait, got {other:?}"),
-    }
-}
-
-#[test]
-fn max_retries_zero_gives_up_immediately() {
-    let mut params = base_params();
-    params.max_retries = Some(0);
-    let mut jitter = FixedJitter::new(vec![0.0]);
-    match compute(&params, State::default(), &mut jitter) {
-        Step::GiveUp { reason, state } => {
-            assert_eq!(reason, Termination::MaxRetries);
-            assert_eq!(state.retries, 1);
+    );
+    // Both budgets overflow; retry exhaustion takes precedence.
+    assert_eq!(
+        compute(&both, at_limit, &mut || 0.0),
+        Step::GiveUp {
+            reason: Termination::MaxRetries,
+            state: saturated
         }
-        other => panic!("expected GiveUp, got {other:?}"),
-    }
+    );
+    assert_eq!(wait(duration_only, at_limit, -1.0).elapsed, Duration::MAX);
 }
 
 #[test]
-fn max_retries_exceeded() {
-    let mut params = base_params();
-    params.initial_rt = ms(100);
-    params.max_retries = Some(2);
-    let mut jitter = FixedJitter::new(vec![0.0, 0.0, 0.0]);
-    let mut state = State::default();
-    for _ in 0..2 {
-        match compute(&params, state, &mut jitter) {
-            Step::Wait { state: s, .. } => state = s,
-            other => panic!("unexpected GiveUp: {other:?}"),
-        }
-    }
-    match compute(&params, state, &mut jitter) {
-        Step::GiveUp { reason, .. } => assert_eq!(reason, Termination::MaxRetries),
-        other => panic!("expected GiveUp, got {other:?}"),
-    }
-}
-
-#[test]
-fn max_duration_exceeded() {
-    let mut params = base_params();
-    params.max_interval = Some(ms(10_000));
-    params.max_duration = Some(ms(5_000));
-    let mut jitter = FixedJitter::new(vec![0.0, 0.0, 0.0]);
-    let mut state = State::default();
-    for _ in 0..2 {
-        match compute(&params, state, &mut jitter) {
-            Step::Wait { state: s, .. } => state = s,
-            other => panic!("unexpected GiveUp: {other:?}"),
-        }
-    }
-    match compute(&params, state, &mut jitter) {
-        Step::GiveUp { reason, .. } => assert_eq!(reason, Termination::MaxDuration),
-        other => panic!("expected GiveUp, got {other:?}"),
-    }
-}
-
-#[test]
-fn first_rt_exceeding_max_duration_gives_up_immediately() {
-    let mut params = base_params();
-    params.max_duration = Some(ms(500));
-    let mut jitter = FixedJitter::new(vec![0.0]);
-    match compute(&params, State::default(), &mut jitter) {
-        Step::GiveUp { reason, .. } => assert_eq!(reason, Termination::MaxDuration),
-        other => panic!("expected GiveUp, got {other:?}"),
-    }
-}
-
-#[test]
-fn rekey_mid_sequence() {
-    let mut params = base_params();
-    params.max_interval = Some(ms(5000));
-    let mut jitter = FixedJitter::new(vec![0.0, 0.0, 0.0]);
-    let mut state = State::default();
-    for _ in 0..3 {
-        state = compute(&params, state, &mut jitter).state();
-    }
-    assert_eq!(state.last_rt, ms(4000));
-
-    // Re-key: lower MRT to 3000ms. State carries forward unchanged.
-    params.max_interval = Some(ms(3000));
-    let mut jitter2 = FixedJitter::new(vec![0.0]);
-    match compute(&params, state, &mut jitter2) {
-        Step::Wait { rt, .. } => assert_eq!(rt, ms(3000)),
-        other => panic!("expected Wait, got {other:?}"),
-    }
+fn doubling_saturates_before_applying_the_cap() {
+    let params = Params::new(Duration::from_secs(1 << 63));
+    let first = wait(params, State::default(), 0.0);
+    let second = wait(params, first, 0.0);
+    assert_eq!(second.last_rt, Duration::MAX);
+    assert_eq!(second.elapsed, Duration::MAX);
+    let cap = Duration::MAX - Duration::from_nanos(1);
+    assert_eq!(wait(params.with_max_interval(cap), first, 0.0).last_rt, cap);
 }
 
 #[test]
 fn fixed_jitter_exhaustion_repeats_last_value() {
     let mut fj = FixedJitter::new(vec![0.5, -0.25]);
     assert_eq!(fj.next_jitter(), 0.5);
-    assert_eq!(fj.next_jitter(), -0.25);
     for _ in 0..3 {
         assert_eq!(fj.next_jitter(), -0.25);
     }
@@ -201,9 +209,6 @@ fn fixed_jitter_exhaustion_repeats_last_value() {
 
 #[test]
 fn fixed_jitter_empty_returns_zero() {
-    // An empty FixedJitter has no "last value" to repeat, so it must fall
-    // back to 0.0 -- the only sensible default when there's nothing to
-    // replay.
     let mut fj = FixedJitter::new(Vec::new());
     for _ in 0..3 {
         assert_eq!(fj.next_jitter(), 0.0);
@@ -226,13 +231,13 @@ fn params_new_defaults_to_unbounded() {
 }
 
 #[test]
-fn params_builder_with_methods() {
-    let params = Params::new(ms(1000))
+fn params_builders_work_in_constants() {
+    const PARAMS: Params = Params::new(ms(1000))
         .with_max_interval(ms(30_000))
         .with_max_retries(10)
         .with_max_duration(ms(60_000));
     assert_eq!(
-        params,
+        PARAMS,
         Params {
             initial_rt: ms(1000),
             max_interval: Some(ms(30_000)),
@@ -240,57 +245,4 @@ fn params_builder_with_methods() {
             max_duration: Some(ms(60_000)),
         }
     );
-}
-
-#[test]
-fn closures_work_as_jitter_sources() {
-    let mut calls = 0;
-    let mut jitter = || {
-        calls += 1;
-        0.25
-    };
-    assert_eq!(jitter.next_jitter(), 0.25);
-    assert_eq!(calls, 1);
-
-    // A closure can be passed directly to `compute`, with no wrapper type.
-    let params = base_params();
-    match compute(&params, State::default(), &mut || 0.1) {
-        Step::Wait { rt, .. } => assert_eq!(rt, ms(1100)),
-        other => panic!("expected Wait, got {other:?}"),
-    }
-}
-
-#[test]
-fn nan_jitter_falls_back_to_unjittered_base() {
-    let params = base_params();
-    match compute(&params, State::default(), &mut || f64::NAN) {
-        Step::Wait { rt, .. } => assert_eq!(rt, ms(1000)),
-        other => panic!("expected Wait, got {other:?}"),
-    }
-}
-
-#[test]
-fn nan_from_zero_times_infinity_does_not_leak() {
-    // InitialRT=0 combined with +Inf jitter produces 0 * +Inf = NaN in the
-    // underlying float math; this must not leak through as NaN.
-    let mut params = base_params();
-    params.initial_rt = Duration::ZERO;
-    match compute(&params, State::default(), &mut || f64::INFINITY) {
-        Step::Wait { rt, .. } => assert_eq!(rt, Duration::ZERO),
-        other => panic!("expected Wait, got {other:?}"),
-    }
-}
-
-#[test]
-fn retries_saturates_instead_of_overflowing() {
-    let params = base_params();
-    let prev = State {
-        retries: u64::MAX,
-        last_rt: ms(1000),
-        elapsed: ms(1000),
-    };
-    match compute(&params, prev, &mut || 0.0) {
-        Step::Wait { state, .. } => assert_eq!(state.retries, u64::MAX),
-        other => panic!("expected Wait, got {other:?}"),
-    }
 }

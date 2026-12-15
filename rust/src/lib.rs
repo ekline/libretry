@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Erik Kline
 // SPDX-License-Identifier: MIT
 
-//! A pure, sans-I/O retransmission backoff calculator, generic over
-//! protocol.
+//! A protocol-independent, sans-I/O retransmission backoff calculator.
 //!
 //! The shape of the parameters and the doubling-with-jitter algorithm are
 //! drawn from RFC 9915 section 15, but this crate has no DHCPv6, CoAP,
@@ -38,8 +37,8 @@ pub struct Params {
     /// base in the first `compute` call.
     pub initial_rt: Duration,
 
-    /// Upper bound on the pre-jitter base interval (RFC 9915 MRT).
-    /// `None` means unbounded.
+    /// Upper bound on the doubled base before jitter (RFC 9915 MRT).
+    /// The initial timeout bypasses this cap. `None` means unbounded.
     pub max_interval: Option<Duration>,
 
     /// Give up once this many retransmissions have been scheduled
@@ -63,7 +62,8 @@ impl Params {
     ///     .with_max_interval(Duration::from_secs(30))
     ///     .with_max_retries(10);
     /// ```
-    pub fn new(initial_rt: Duration) -> Self {
+    #[must_use]
+    pub const fn new(initial_rt: Duration) -> Self {
         Self {
             initial_rt,
             max_interval: None,
@@ -73,22 +73,25 @@ impl Params {
     }
 
     /// Sets `max_interval` (RFC 9915 MRT), the upper bound on the
-    /// pre-jitter base interval.
-    pub fn with_max_interval(mut self, max_interval: Duration) -> Self {
+    /// pre-jitter base interval after the first call.
+    #[must_use]
+    pub const fn with_max_interval(mut self, max_interval: Duration) -> Self {
         self.max_interval = Some(max_interval);
         self
     }
 
     /// Sets `max_retries` (RFC 9915 MRC), the retry budget. `0` permits no
     /// retransmissions at all.
-    pub fn with_max_retries(mut self, max_retries: u64) -> Self {
+    #[must_use]
+    pub const fn with_max_retries(mut self, max_retries: u64) -> Self {
         self.max_retries = Some(max_retries);
         self
     }
 
     /// Sets `max_duration` (RFC 9915 MRD), the cumulative scheduled-time
     /// budget.
-    pub fn with_max_duration(mut self, max_duration: Duration) -> Self {
+    #[must_use]
+    pub const fn with_max_duration(mut self, max_duration: Duration) -> Self {
         self.max_duration = Some(max_duration);
         self
     }
@@ -98,19 +101,19 @@ impl Params {
 ///
 /// The [`Default`] value is the initial state, which the caller passes
 /// for the first call. States may be freely constructed and serialized
-/// by callers; there are no hidden invariants.
+/// by callers. The state returned on [`Step::GiveUp`] includes the rejected
+/// candidate, even though the caller must not wait or retransmit for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct State {
-    /// Number of retransmissions scheduled so far. Zero before the first
-    /// call. Saturates at `u64::MAX` instead of overflowing (see
-    /// `compute`'s use of `saturating_add`); reaching that in practice
-    /// would require billions of calls per second for centuries.
+    /// Number of candidates computed, saturating at `u64::MAX`.
+    /// Only zero selects the initial timeout.
     pub retries: u64,
 
-    /// Most recently computed RT. Zero before the first call.
+    /// Most recently computed RT. Once computed, a zero RT stays zero
+    /// on subsequent calls, regardless of jitter.
     pub last_rt: Duration,
 
-    /// Sum of all RTs scheduled so far. Zero before the first call.
+    /// Sum of candidate RTs, saturating at [`Duration::MAX`].
     pub elapsed: Duration,
 }
 
@@ -128,6 +131,7 @@ pub enum Termination {
 /// The result of a [`compute`] call: either a wait instruction or a
 /// terminal give-up signal. Carries the updated [`State`] in both cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
 pub enum Step {
     /// Wait `rt` before retransmitting.
     Wait {
@@ -140,7 +144,7 @@ pub enum Step {
     GiveUp {
         /// Why the caller should give up.
         reason: Termination,
-        /// The updated state.
+        /// The updated state, including the rejected candidate.
         state: State,
     },
 }
@@ -149,8 +153,7 @@ impl Step {
     /// Returns the updated [`State`], regardless of variant.
     pub fn state(&self) -> State {
         match *self {
-            Step::Wait { state, .. } => state,
-            Step::GiveUp { state, .. } => state,
+            Step::Wait { state, .. } | Step::GiveUp { state, .. } => state,
         }
     }
 }
@@ -208,42 +211,48 @@ impl JitterSource for FixedJitter {
     }
 }
 
-/// Performs one retransmission-timeout computation. Pure given a
-/// deterministic [`JitterSource`].
+/// Computes one candidate timeout, consuming exactly one jitter value even
+/// when returning [`Step::GiveUp`]. Both variants include the candidate in
+/// their state, but only [`Step::Wait`] authorizes a retransmission.
+///
+/// The first base is `initial_rt`; later bases double the previous timeout
+/// and apply `max_interval` before jitter. A zero base stays zero. Zero and
+/// NaN jitter preserve the base exactly. Otherwise `base + base * jitter` is
+/// evaluated in `f64` nanoseconds, rounded to nearest (ties away from zero)
+/// and clamped to the range of [`Duration`].
+///
+/// Meeting a budget exactly is allowed. Exceeding it, even by overflowing
+/// the stored count or elapsed time, is not. The retry limit takes precedence.
 ///
 /// See `SPEC.md` section 5 for the full algorithm description.
 pub fn compute<J: JitterSource + ?Sized>(params: &Params, prev: State, jitter: &mut J) -> Step {
-    let base = select_base(params, &prev);
-
-    let j = jitter.next_jitter();
-    let rt = apply_jitter(base, j);
-
-    let new_state = State {
+    let rt = apply_jitter(select_base(params, &prev), jitter.next_jitter());
+    let elapsed = prev.elapsed.checked_add(rt);
+    let state = State {
         retries: prev.retries.saturating_add(1),
         last_rt: rt,
-        elapsed: saturating_add(prev.elapsed, rt),
+        elapsed: elapsed.unwrap_or(Duration::MAX),
     };
 
-    // Termination is evaluated against new_state, not prev, in this order.
-    if let Some(max_retries) = params.max_retries {
-        if new_state.retries > max_retries {
-            return Step::GiveUp {
-                reason: Termination::MaxRetries,
-                state: new_state,
-            };
+    // Saturated state cannot distinguish reaching a maximum from exceeding it.
+    if params
+        .max_retries
+        .is_some_and(|limit| prev.retries >= limit)
+    {
+        Step::GiveUp {
+            reason: Termination::MaxRetries,
+            state,
         }
-    }
-    if let Some(max_duration) = params.max_duration {
-        if new_state.elapsed > max_duration {
-            return Step::GiveUp {
-                reason: Termination::MaxDuration,
-                state: new_state,
-            };
+    } else if params
+        .max_duration
+        .is_some_and(|limit| elapsed.map_or(true, |sum| sum > limit))
+    {
+        Step::GiveUp {
+            reason: Termination::MaxDuration,
+            state,
         }
-    }
-    Step::Wait {
-        rt,
-        state: new_state,
+    } else {
+        Step::Wait { rt, state }
     }
 }
 
@@ -252,63 +261,39 @@ fn select_base(params: &Params, prev: &State) -> Duration {
     if prev.retries == 0 {
         return params.initial_rt;
     }
-    let candidate = saturating_scale(prev.last_rt);
-    match params.max_interval {
-        Some(max_interval) if candidate > max_interval => max_interval,
-        _ => candidate,
-    }
+    prev.last_rt
+        .saturating_mul(SCALE_FACTOR)
+        .min(params.max_interval.unwrap_or(Duration::MAX))
 }
 
-/// Implements SPEC.md section 5.2: computes `base + base * j` in `f64`
-/// (deliberately not `base * (1 + j)`; the two are not equivalent under
-/// floating-point arithmetic, and conformance vectors are sensitive to
-/// evaluation order), then rounds to the nearest nanosecond, half away
-/// from zero. Results below zero (which requires `j < -1.0`) saturate to
-/// zero. A NaN result is treated as if jitter were 0.0.
 fn apply_jitter(base: Duration, j: f64) -> Duration {
-    let base_f = base.as_nanos() as f64;
-    let mut rt_f = base_f + base_f * j;
-    if rt_f.is_nan() {
-        // A NaN result (whether from a NaN jitter value, or a 0 * +-Inf
-        // edge case when base is zero and jitter is infinite) is treated
-        // as if jitter were 0.0, falling back to the unjittered base
-        // rather than propagating NaN into a nonsensical Duration.
-        rt_f = base_f;
+    // Avoid losing low bits to f64, and avoid 0 * infinity.
+    if base.is_zero() || j == 0.0 || j.is_nan() {
+        return base;
     }
-    if rt_f < 0.0 {
+
+    // Factoring this as base * (1 + j) changes rounding (SPEC.md §5.2).
+    let base = base.as_nanos() as f64;
+    let rt = base + base * j;
+    if rt <= 0.0 {
         return Duration::ZERO;
     }
-    // rt_f is non-negative here, so "half away from zero" and "half up"
-    // coincide: floor(rt_f + 0.5). This deliberately avoids `f64::round`,
-    // which is a `std`-only method not available under `no_std` without a
-    // `libm` dependency; the `as u64` cast truncates toward zero, which
-    // is floor() for non-negative operands.
-    let biased = rt_f + 0.5;
-    if biased >= u64::MAX as f64 {
-        return Duration::from_nanos(u64::MAX);
+    let whole = rt as u128;
+    if whole >= Duration::MAX.as_nanos() {
+        return Duration::MAX;
     }
-    Duration::from_nanos(biased as u64)
+
+    // Adding 0.5 before truncation can change an already integral odd f64.
+    let nanos = whole + u128::from(rt - whole as f64 >= 0.5);
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    Duration::new(
+        (nanos / NANOS_PER_SEC) as u64,
+        (nanos % NANOS_PER_SEC) as u32,
+    )
 }
 
-/// The fixed per-retry growth factor mandated by RFC 9915 section 15
-/// (`RT = 2*RTprev + jitter`), currently 2 (doubling). Named generically
-/// rather than e.g. `DOUBLING_FACTOR` in case a future major version needs
-/// to generalize it; it is intentionally not a `Params` field today --
-/// `SPEC.md` section 5.1 defines this algorithm as doubling, not as
-/// configurable exponential backoff with an arbitrary base.
+// Intervals double before capping and jitter (SPEC.md §5.1).
 const SCALE_FACTOR: u32 = 2;
-
-/// Multiplies `d` by [`SCALE_FACTOR`], saturating at the maximum
-/// representable `Duration` instead of overflowing.
-fn saturating_scale(d: Duration) -> Duration {
-    d.checked_mul(SCALE_FACTOR).unwrap_or(Duration::MAX)
-}
-
-/// Adds `a` and `b`, saturating at the maximum representable `Duration`
-/// instead of overflowing.
-fn saturating_add(a: Duration, b: Duration) -> Duration {
-    a.checked_add(b).unwrap_or(Duration::MAX)
-}
 
 #[cfg(feature = "rand")]
 mod uniform {

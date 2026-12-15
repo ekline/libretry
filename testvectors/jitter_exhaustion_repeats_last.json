@@ -1,6 +1,6 @@
 {
   "name": "jitter_exhaustion_repeats_last",
-  "description": "IRT=1s, unbounded MRT/MRC/MRD, only 3 jitter values (0.0, 0.5, -0.25) supplied for 6 steps. Steps 4-6 must repeat -0.25 (the last value), not fall back to 0.0.",
+  "description": "Steps 4-6 reuse the final jitter of -0.25.",
   "phases": [
     {
       "params": {
@@ -17,45 +17,45 @@
       "expected": [
         {
           "kind": "wait",
-          "rt_ms": 1000,
+          "rt_ns": 1000000000,
           "retries": 1,
-          "last_rt_ms": 1000,
-          "elapsed_ms": 1000
+          "last_rt_ns": 1000000000,
+          "elapsed_ns": 1000000000
         },
         {
           "kind": "wait",
-          "rt_ms": 3000,
+          "rt_ns": 3000000000,
           "retries": 2,
-          "last_rt_ms": 3000,
-          "elapsed_ms": 4000
+          "last_rt_ns": 3000000000,
+          "elapsed_ns": 4000000000
         },
         {
           "kind": "wait",
-          "rt_ms": 4500,
+          "rt_ns": 4500000000,
           "retries": 3,
-          "last_rt_ms": 4500,
-          "elapsed_ms": 8500
+          "last_rt_ns": 4500000000,
+          "elapsed_ns": 8500000000
         },
         {
           "kind": "wait",
-          "rt_ms": 6750,
+          "rt_ns": 6750000000,
           "retries": 4,
-          "last_rt_ms": 6750,
-          "elapsed_ms": 15250
+          "last_rt_ns": 6750000000,
+          "elapsed_ns": 15250000000
         },
         {
           "kind": "wait",
-          "rt_ms": 10125,
+          "rt_ns": 10125000000,
           "retries": 5,
-          "last_rt_ms": 10125,
-          "elapsed_ms": 25375
+          "last_rt_ns": 10125000000,
+          "elapsed_ns": 25375000000
         },
         {
           "kind": "wait",
-          "rt_ms": 15187,
+          "rt_ns": 15187500000,
           "retries": 6,
-          "last_rt_ms": 15187,
-          "elapsed_ms": 40562
+          "last_rt_ns": 15187500000,
+          "elapsed_ns": 40562500000
         }
       ]
     }

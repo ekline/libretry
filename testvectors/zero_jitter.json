@@ -1,6 +1,6 @@
 {
   "name": "zero_jitter",
-  "description": "IRT=500ms, unbounded MRT/MRC/MRD, all jitter 0.0: pure doubling (500, 1000, 2000, 4000, 8000, 16000ms) with no randomness and no termination.",
+  "description": "Unbounded doubling with no jitter.",
   "phases": [
     {
       "params": {
@@ -9,56 +9,49 @@
         "max_retries": null,
         "max_duration_ms": null
       },
-      "jitter": [
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0
-      ],
+      "jitter": [],
       "expected": [
         {
           "kind": "wait",
-          "rt_ms": 500,
+          "rt_ns": 500000000,
           "retries": 1,
-          "last_rt_ms": 500,
-          "elapsed_ms": 500
+          "last_rt_ns": 500000000,
+          "elapsed_ns": 500000000
         },
         {
           "kind": "wait",
-          "rt_ms": 1000,
+          "rt_ns": 1000000000,
           "retries": 2,
-          "last_rt_ms": 1000,
-          "elapsed_ms": 1500
+          "last_rt_ns": 1000000000,
+          "elapsed_ns": 1500000000
         },
         {
           "kind": "wait",
-          "rt_ms": 2000,
+          "rt_ns": 2000000000,
           "retries": 3,
-          "last_rt_ms": 2000,
-          "elapsed_ms": 3500
+          "last_rt_ns": 2000000000,
+          "elapsed_ns": 3500000000
         },
         {
           "kind": "wait",
-          "rt_ms": 4000,
+          "rt_ns": 4000000000,
           "retries": 4,
-          "last_rt_ms": 4000,
-          "elapsed_ms": 7500
+          "last_rt_ns": 4000000000,
+          "elapsed_ns": 7500000000
         },
         {
           "kind": "wait",
-          "rt_ms": 8000,
+          "rt_ns": 8000000000,
           "retries": 5,
-          "last_rt_ms": 8000,
-          "elapsed_ms": 15500
+          "last_rt_ns": 8000000000,
+          "elapsed_ns": 15500000000
         },
         {
           "kind": "wait",
-          "rt_ms": 16000,
+          "rt_ns": 16000000000,
           "retries": 6,
-          "last_rt_ms": 16000,
-          "elapsed_ms": 31500
+          "last_rt_ns": 16000000000,
+          "elapsed_ns": 31500000000
         }
       ]
     }

@@ -10,200 +10,154 @@ import (
 	"time"
 )
 
-func ms(n int64) time.Duration { return time.Duration(n) * time.Millisecond }
-
-func TestFirstCallUsesInitialRT(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxRetries: -1}
-	step := Compute(params, State{}, NewFixedJitter([]float64{0}))
-	if step.Done {
-		t.Fatalf("expected Done=false, got Done=true (reason %v)", step.Reason)
-	}
-	if step.RT != ms(1000) {
-		t.Errorf("RT = %v, want %v", step.RT, ms(1000))
-	}
-	if step.State.Retries != 1 {
-		t.Errorf("Retries = %d, want 1", step.State.Retries)
+func TestBaseIntervals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cap  time.Duration
+		want []time.Duration
+	}{
+		{"unbounded", 0, []time.Duration{10, 20, 40, 80}},
+		{"capped", 30, []time.Duration{10, 20, 30, 30}},
+		{"first bypasses cap", 5, []time.Duration{10, 5, 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := NewParams(10, WithMaxInterval(tc.cap))
+			var state State
+			for i, rt := range tc.want {
+				step := Compute(params, state, NewFixedJitter(nil))
+				state = State{Retries: i + 1, LastRT: rt, Elapsed: state.Elapsed + rt}
+				if want := (Step{RT: rt, State: state}); step != want {
+					t.Fatalf("step %d: got %+v, want %+v", i, step, want)
+				}
+			}
+		})
 	}
 }
 
-func TestDoublingWithoutCap(t *testing.T) {
-	params := Params{InitialRT: ms(500), MaxRetries: -1}
-	jitter := NewFixedJitter([]float64{0, 0, 0, 0})
-	state := State{}
-	want := []time.Duration{ms(500), ms(1000), ms(2000), ms(4000)}
-	for i, w := range want {
+func TestZeroRTIsAbsorbing(t *testing.T) {
+	params := NewParams(time.Second, WithMaxDuration(time.Second))
+	jitter := NewFixedJitter([]float64{-1.5, 0.5, math.Inf(1)})
+	var state State
+	for i := 1; i <= 3; i++ {
 		step := Compute(params, state, jitter)
-		if step.RT != w {
-			t.Errorf("step %d: RT = %v, want %v", i, step.RT, w)
+		if want := (Step{State: State{Retries: i}}); step != want {
+			t.Fatalf("step %d: got %+v, want %+v", i, step, want)
 		}
 		state = step.State
 	}
 }
 
-func TestMaxIntervalCaps(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxInterval: ms(3000), MaxRetries: -1}
-	jitter := NewFixedJitter([]float64{0, 0, 0, 0})
-	state := State{}
-	want := []time.Duration{ms(1000), ms(2000), ms(3000), ms(3000)}
-	for i, w := range want {
-		step := Compute(params, state, jitter)
-		if step.RT != w {
-			t.Errorf("step %d: RT = %v, want %v", i, step.RT, w)
-		}
-		state = step.State
+func TestSignedInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params Params
+		prev   State
+		jitter float64
+		want   State
+	}{
+		{"negative initial before jitter", NewParams(-10), State{}, -2, State{Retries: 1}},
+		{"negative last before jitter", NewParams(10), State{Retries: 1, LastRT: -10}, -2, State{Retries: 2}},
+		{"negative last before doubling", NewParams(10), State{Retries: 1, LastRT: math.MinInt64 + 1}, 0, State{Retries: 2}},
+		{"negative limits unbounded", Params{MaxInterval: -1, MaxRetries: -2, MaxDuration: -3},
+			State{Retries: 1, LastRT: 10, Elapsed: 10}, 0, State{Retries: 2, LastRT: 20, Elapsed: 30}},
+		{"signed checkpoint", Params{InitialRT: 100, MaxRetries: 0, MaxDuration: 1},
+			State{Retries: -2, LastRT: 3, Elapsed: -10}, 0, State{Retries: -1, LastRT: 6, Elapsed: -4}},
+		{"minimum elapsed", NewParams(math.MaxInt64, WithMaxDuration(1)),
+			State{Elapsed: math.MinInt64}, 0, State{Retries: 1, LastRT: math.MaxInt64, Elapsed: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Compute(tc.params, tc.prev, NewFixedJitter([]float64{tc.jitter}))
+			want := Step{RT: tc.want.LastRT, State: tc.want}
+			if got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
 	}
 }
 
-func TestFirstCallDetectionUsesRetriesNotLastRT(t *testing.T) {
-	// A caller resuming from a checkpointed state with Retries > 0 (even
-	// if LastRT happens to be zero) must NOT be treated as a first call.
-	params := Params{InitialRT: ms(1000), MaxRetries: -1}
-	prev := State{Retries: 1, LastRT: 0, Elapsed: ms(1000)}
-	step := Compute(params, prev, NewFixedJitter([]float64{0}))
-	// base = saturatingScale(0) = 0, not InitialRT.
-	if step.RT != 0 {
-		t.Errorf("RT = %v, want 0 (base should double LastRT, not reuse InitialRT)", step.RT)
-	}
-}
-
-func TestJitterPositive(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxRetries: -1}
-	step := Compute(params, State{}, NewFixedJitter([]float64{0.1}))
-	if step.RT != ms(1100) {
-		t.Errorf("RT = %v, want %v", step.RT, ms(1100))
-	}
-}
-
-func TestJitterNegativeSaturatesToZero(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxRetries: -1}
-	step := Compute(params, State{}, NewFixedJitter([]float64{-1.5}))
-	if step.RT != 0 {
-		t.Errorf("RT = %v, want 0", step.RT)
-	}
-	if step.State.Elapsed != 0 {
-		t.Errorf("Elapsed = %v, want 0", step.State.Elapsed)
-	}
-}
-
-func TestMaxRetriesZeroGivesUpImmediately(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxRetries: 0}
-	step := Compute(params, State{}, NewFixedJitter([]float64{0}))
-	if !step.Done {
-		t.Fatalf("expected Done=true")
-	}
-	if step.Reason != MaxRetriesExceeded {
-		t.Errorf("Reason = %v, want MaxRetriesExceeded", step.Reason)
-	}
-	if step.State.Retries != 1 {
-		t.Errorf("Retries = %d, want 1 (the give-up call still counts)", step.State.Retries)
-	}
-}
-
-func TestMaxRetriesExceeded(t *testing.T) {
-	params := Params{InitialRT: ms(100), MaxRetries: 2}
-	jitter := NewFixedJitter([]float64{0, 0, 0})
-	state := State{}
-	for i := 0; i < 2; i++ {
-		step := Compute(params, state, jitter)
-		if step.Done {
-			t.Fatalf("step %d: unexpected Done=true", i)
-		}
-		state = step.State
-	}
-	step := Compute(params, state, jitter)
-	if !step.Done || step.Reason != MaxRetriesExceeded {
-		t.Fatalf("3rd call: Done=%v Reason=%v, want Done=true Reason=MaxRetriesExceeded", step.Done, step.Reason)
-	}
-}
-
-func TestMaxDurationExceeded(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxInterval: ms(10000), MaxDuration: ms(5000), MaxRetries: -1}
-	jitter := NewFixedJitter([]float64{0, 0, 0})
-	state := State{}
-	// 1000, 2000 -> elapsed 3000 (ok), then 4000 -> elapsed 7000 (exceeds 5000).
-	for i := 0; i < 2; i++ {
-		step := Compute(params, state, jitter)
-		if step.Done {
-			t.Fatalf("step %d: unexpected Done=true", i)
-		}
-		state = step.State
-	}
-	step := Compute(params, state, jitter)
-	if !step.Done || step.Reason != MaxDurationExceeded {
-		t.Fatalf("3rd call: Done=%v Reason=%v, want Done=true Reason=MaxDurationExceeded", step.Done, step.Reason)
-	}
-}
-
-func TestFirstRTExceedingMaxDurationGivesUpImmediately(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxDuration: ms(500), MaxRetries: -1}
-	step := Compute(params, State{}, NewFixedJitter([]float64{0}))
-	if !step.Done || step.Reason != MaxDurationExceeded {
-		t.Fatalf("Done=%v Reason=%v, want Done=true Reason=MaxDurationExceeded", step.Done, step.Reason)
-	}
-}
-
-func TestRekeyMidSequence(t *testing.T) {
-	params := Params{InitialRT: ms(1000), MaxInterval: ms(5000), MaxRetries: -1}
-	jitter := NewFixedJitter([]float64{0, 0, 0})
-	state := State{}
-	for i := 0; i < 3; i++ {
-		step := Compute(params, state, jitter)
-		state = step.State
-	}
-	if state.LastRT != ms(4000) {
-		t.Fatalf("checkpoint LastRT = %v, want %v", state.LastRT, ms(4000))
-	}
-
-	// Re-key: lower MRT to 3000ms. State carries forward unchanged.
-	params.MaxInterval = ms(3000)
-	step := Compute(params, state, NewFixedJitter([]float64{0}))
-	if step.RT != ms(3000) {
-		t.Errorf("post-rekey RT = %v, want %v (capped by new MRT)", step.RT, ms(3000))
-	}
-}
-
-func TestFixedJitterExhaustionRepeatsLastValue(t *testing.T) {
-	fj := NewFixedJitter([]float64{0.5, -0.25})
-	if got := fj.NextJitter(); got != 0.5 {
-		t.Fatalf("1st NextJitter() = %v, want 0.5", got)
-	}
-	if got := fj.NextJitter(); got != -0.25 {
-		t.Fatalf("2nd NextJitter() = %v, want -0.25", got)
-	}
-	for i := 0; i < 3; i++ {
-		if got := fj.NextJitter(); got != -0.25 {
-			t.Fatalf("post-exhaustion NextJitter() #%d = %v, want -0.25 (the last value, repeated)", i, got)
+func TestJitterNanoseconds(t *testing.T) {
+	const large = 1<<53 + 1 // not representable as float64
+	for _, tc := range []struct {
+		base   time.Duration
+		jitter float64
+		want   time.Duration
+	}{
+		{1<<52 + 1, 0, 1<<52 + 1},
+		{large, 0, large},
+		{1, -1, 0},
+		{large, math.NaN(), large},
+		{1, 0.49, 1},
+		{1, 0.5, 2},
+		{3, -0.5, 2},
+		// Separately rounded, 5 * -0.9 is -4.5. Fusing the addition or
+		// using 5 * (1 + j) gives just under 0.5 instead of exactly 0.5.
+		{5, -0.9, 1},
+		{0, math.Inf(1), 0},
+		{1, math.Inf(-1), 0},
+		{1, math.Inf(1), math.MaxInt64},
+		{1 << 62, 1, math.MaxInt64},
+	} {
+		got := Compute(NewParams(tc.base), State{}, NewFixedJitter([]float64{tc.jitter}))
+		if got.Done || got.RT != tc.want {
+			t.Errorf("base %v, jitter %v: got %+v, want RT %v", tc.base, tc.jitter, got, tc.want)
 		}
 	}
 }
 
-func TestFixedJitterEmptyReturnsZero(t *testing.T) {
-	// An empty FixedJitter has no "last value" to repeat, so it must fall
-	// back to 0.0 -- the only sensible default when there's nothing to
-	// replay.
-	fj := NewFixedJitter(nil)
-	for i := 0; i < 3; i++ {
-		if got := fj.NextJitter(); got != 0.0 {
-			t.Fatalf("NextJitter() #%d = %v, want 0.0", i, got)
-		}
+func TestBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params Params
+		prev   State
+		want   Step
+	}{
+		{"no retries", Params{InitialRT: 10}, State{},
+			Step{Done: true, Reason: MaxRetriesExceeded, State: State{Retries: 1, LastRT: 10, Elapsed: 10}}},
+		{"first exceeds duration", NewParams(10, WithMaxDuration(5)), State{},
+			Step{Done: true, Reason: MaxDurationExceeded, State: State{Retries: 1, LastRT: 10, Elapsed: 10}}},
+		{"both equal", Params{MaxRetries: 2, MaxDuration: 30}, State{Retries: 1, LastRT: 10, Elapsed: 10},
+			Step{RT: 20, State: State{Retries: 2, LastRT: 20, Elapsed: 30}}},
+		{"cumulative duration", NewParams(10, WithMaxDuration(29)), State{Retries: 1, LastRT: 10, Elapsed: 10},
+			Step{Done: true, Reason: MaxDurationExceeded, State: State{Retries: 2, LastRT: 20, Elapsed: 30}}},
+		{"both equal at maximum", Params{MaxRetries: math.MaxInt, MaxDuration: math.MaxInt64},
+			State{Retries: math.MaxInt - 1, LastRT: 1, Elapsed: math.MaxInt64 - 2},
+			Step{RT: 2, State: State{Retries: math.MaxInt, LastRT: 2, Elapsed: math.MaxInt64}}},
+		{"retry overflow", Params{MaxRetries: math.MaxInt}, State{Retries: math.MaxInt, LastRT: 1},
+			Step{Done: true, Reason: MaxRetriesExceeded, State: State{Retries: math.MaxInt, LastRT: 2, Elapsed: 2}}},
+		{"duration overflow", NewParams(10, WithMaxDuration(math.MaxInt64)), State{Elapsed: math.MaxInt64 - 9},
+			Step{Done: true, Reason: MaxDurationExceeded, State: State{Retries: 1, LastRT: 10, Elapsed: math.MaxInt64}}},
+		{"retry takes precedence", Params{MaxRetries: math.MaxInt, MaxDuration: math.MaxInt64},
+			State{Retries: math.MaxInt, LastRT: 1, Elapsed: math.MaxInt64},
+			Step{Done: true, Reason: MaxRetriesExceeded, State: State{Retries: math.MaxInt, LastRT: 2, Elapsed: math.MaxInt64}}},
+		{"unbounded saturates", NewParams(10), State{Retries: math.MaxInt, LastRT: math.MaxInt64, Elapsed: 1},
+			Step{RT: math.MaxInt64, State: State{Retries: math.MaxInt, LastRT: math.MaxInt64, Elapsed: math.MaxInt64}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Compute(tc.params, tc.prev, NewFixedJitter(nil)); got != tc.want {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
-func TestFixedJitterCopiesInput(t *testing.T) {
-	values := []float64{1, 2, 3}
+func TestFixedJitter(t *testing.T) {
+	values := []float64{0.5, -0.25}
 	fj := NewFixedJitter(values)
 	values[0] = 99
-	if got := fj.NextJitter(); got != 1 {
-		t.Fatalf("NextJitter() = %v, want 1 (should be unaffected by later mutation)", got)
+	for i, want := range []float64{0.5, -0.25, -0.25, -0.25} {
+		if got := fj.NextJitter(); got != want {
+			t.Fatalf("draw %d: got %v, want %v", i, got, want)
+		}
+	}
+	if got := NewFixedJitter(nil).NextJitter(); got != 0 {
+		t.Errorf("empty source: got %v, want 0", got)
 	}
 }
 
 func TestUniformJitterWithinBounds(t *testing.T) {
-	rng := rand.New(rand.NewPCG(1, 2))
-	uj := NewUniformJitter(rng, 0.1)
-	for i := 0; i < 1000; i++ {
-		v := uj.NextJitter()
-		if v < -0.1 || v > 0.1 {
+	uj := NewUniformJitter(rand.New(rand.NewPCG(1, 2)), 0.1)
+	for range 1000 {
+		if v := uj.NextJitter(); v < -0.1 || v > 0.1 {
 			t.Fatalf("NextJitter() = %v, out of bounds [-0.1, 0.1]", v)
 		}
 	}
@@ -222,144 +176,60 @@ func TestTerminationString(t *testing.T) {
 	}
 }
 
-func TestNewParamsDefaultsUnbounded(t *testing.T) {
-	params := NewParams(ms(1000))
-	if params.maxIntervalBounded() || params.maxRetriesBounded() || params.maxDurationBounded() {
-		t.Fatalf("NewParams with no options should be fully unbounded, got %+v", params)
+func TestNewParams(t *testing.T) {
+	want := Params{InitialRT: time.Second, MaxRetries: -1}
+	if got := NewParams(time.Second); got != want {
+		t.Fatalf("defaults: got %+v, want %+v", got, want)
 	}
-	// Unlike NewParams, the zero value is NOT fully unbounded (MaxRetries
-	// defaults to 0, "no retransmissions permitted"). This test documents
-	// that NewParams exists specifically to avoid that footgun.
-	if (Params{}).maxRetriesBounded() != true {
-		t.Fatalf("expected the zero value's MaxRetries to be bounded (0), documenting the footgun NewParams avoids")
-	}
-}
-
-func TestNewParamsWithOptions(t *testing.T) {
-	params := NewParams(ms(1000),
-		WithMaxInterval(ms(30000)),
-		WithMaxRetries(10),
-		WithMaxDuration(ms(60000)),
-	)
-	want := Params{InitialRT: ms(1000), MaxInterval: ms(30000), MaxRetries: 10, MaxDuration: ms(60000)}
-	if params != want {
-		t.Fatalf("NewParams(...) = %+v, want %+v", params, want)
+	got := NewParams(time.Second, WithMaxInterval(30*time.Second), WithMaxRetries(10), WithMaxDuration(time.Minute))
+	want = Params{InitialRT: time.Second, MaxInterval: 30 * time.Second, MaxRetries: 10, MaxDuration: time.Minute}
+	if got != want {
+		t.Fatalf("with options: got %+v, want %+v", got, want)
 	}
 }
 
-func TestJitterFunc(t *testing.T) {
-	calls := 0
+func TestSequenceMatchesCompute(t *testing.T) {
+	params := NewParams(time.Second, WithMaxRetries(3))
+	values := []float64{0.5, -0.25, 0.125, -0.5}
+	manual := NewFixedJitter(values)
+	source := NewFixedJitter(values)
+	draws := 0
 	jitter := JitterFunc(func() float64 {
-		calls++
-		return 0.25
+		draws++
+		return source.NextJitter()
 	})
-	if got := jitter.NextJitter(); got != 0.25 {
-		t.Errorf("NextJitter() = %v, want 0.25", got)
-	}
-	if calls != 1 {
-		t.Errorf("underlying function called %d times, want 1", calls)
-	}
-}
-
-func TestSequenceBasic(t *testing.T) {
-	params := NewParams(ms(500))
-	seq := NewSequence(params, NewFixedJitter([]float64{0, 0, 0}))
-	want := []time.Duration{ms(500), ms(1000), ms(2000)}
-	for i, w := range want {
-		if !seq.Next() {
-			reason, _ := seq.Reason()
-			t.Fatalf("step %d: Next() = false unexpectedly (reason %v)", i, reason)
+	seq := NewSequence(params, jitter)
+	var state State
+	for i := range values {
+		if i == 1 {
+			seq = NewSequenceFromState(params, seq.State(), jitter)
+			if seq.State() != state || seq.RT() != 0 || draws != i {
+				t.Fatalf("resume: state=%+v RT=%v draws=%d", seq.State(), seq.RT(), draws)
+			}
 		}
-		if seq.RT() != w {
-			t.Errorf("step %d: RT() = %v, want %v", i, seq.RT(), w)
+		if i == 2 {
+			params.MaxInterval = time.Second
+			seq.SetParams(params)
 		}
-	}
-	if got := seq.State().Retries; got != 3 {
-		t.Errorf("State().Retries = %d, want 3", got)
-	}
-}
-
-func TestSequenceGivesUpAndStaysGivenUp(t *testing.T) {
-	params := NewParams(ms(1000), WithMaxRetries(1))
-	seq := NewSequence(params, NewFixedJitter([]float64{0, 0, 0}))
-	if !seq.Next() {
-		t.Fatalf("1st Next() = false, want true")
-	}
-	if seq.Next() {
-		t.Fatalf("2nd Next() = true, want false")
-	}
-	reason, gaveUp := seq.Reason()
-	if !gaveUp || reason != MaxRetriesExceeded {
-		t.Fatalf("Reason() = (%v, %v), want (MaxRetriesExceeded, true)", reason, gaveUp)
-	}
-	// Once given up, Next keeps returning false without recomputing.
-	if seq.Next() {
-		t.Fatalf("3rd Next() = true, want false (should stay given up)")
-	}
-}
-
-func TestSequenceSetParamsRekeys(t *testing.T) {
-	params := NewParams(ms(1000), WithMaxInterval(ms(5000)))
-	seq := NewSequence(params, NewFixedJitter([]float64{0, 0, 0}))
-	for i := 0; i < 3; i++ {
-		if !seq.Next() {
-			t.Fatalf("step %d: Next() = false unexpectedly", i)
+		want := Compute(params, state, manual)
+		ok := seq.Next()
+		reason, done := seq.Reason()
+		got := Step{RT: seq.RT(), Done: done, Reason: reason, State: seq.State()}
+		if got != want || ok == want.Done || draws != i+1 {
+			t.Fatalf("step %d: Next=%v draws=%d got %+v, want %+v", i, ok, draws, got, want)
 		}
+		state = want.State
 	}
-	if seq.RT() != ms(4000) {
-		t.Fatalf("checkpoint RT() = %v, want %v", seq.RT(), ms(4000))
+	if state.LastRT != time.Second/2 {
+		t.Fatalf("rejected candidate after re-key: got %v, want 500ms", state.LastRT)
 	}
-
-	seq.SetParams(NewParams(ms(1000), WithMaxInterval(ms(3000))))
-	if !seq.Next() {
-		t.Fatalf("post-rekey Next() = false unexpectedly")
-	}
-	if seq.RT() != ms(3000) {
-		t.Errorf("post-rekey RT() = %v, want %v (capped by new MRT)", seq.RT(), ms(3000))
-	}
-}
-
-func TestApplyJitterNaNFallsBackToUnjitteredBase(t *testing.T) {
-	params := NewParams(ms(1000))
-	step := Compute(params, State{}, JitterFunc(func() float64 { return math.NaN() }))
-	if step.RT != ms(1000) {
-		t.Errorf("NaN jitter: RT = %v, want %v (should fall back to unjittered base)", step.RT, ms(1000))
-	}
-}
-
-func TestApplyJitterNaNFromZeroTimesInfinityDoesNotLeak(t *testing.T) {
-	// InitialRT=0 combined with +Inf jitter produces 0 * +Inf = NaN in the
-	// underlying float math; this must not leak through as NaN.
-	params := NewParams(0)
-	step := Compute(params, State{}, JitterFunc(func() float64 { return math.Inf(1) }))
-	if step.RT != 0 {
-		t.Errorf("RT = %v, want 0", step.RT)
-	}
-}
-
-func TestApplyJitterNearInt64MaxDoesNotGoNegative(t *testing.T) {
-	// Regression: float64(math.MaxInt64) rounds up to exactly 2^63 (a
-	// float64 mantissa cannot hold all 63 significant bits), so the
-	// overflow guard must be >=, not >, or this silently produces a huge
-	// negative Duration instead of saturating.
-	params := NewParams(math.MaxInt64)
-	step := Compute(params, State{}, NewFixedJitter([]float64{0}))
-	if step.RT < 0 {
-		t.Fatalf("RT went negative: %v", step.RT)
-	}
-	if step.RT != math.MaxInt64 {
-		t.Errorf("RT = %v, want %v (saturated)", step.RT, time.Duration(math.MaxInt64))
-	}
-}
-
-func TestRetriesSaturatesInsteadOfWrapping(t *testing.T) {
-	params := NewParams(ms(1000))
-	prev := State{Retries: math.MaxInt, LastRT: ms(1000), Elapsed: ms(1000)}
-	step := Compute(params, prev, NewFixedJitter([]float64{0}))
-	if step.State.Retries < 0 {
-		t.Fatalf("Retries went negative: %d (int overflow wraparound)", step.State.Retries)
-	}
-	if step.State.Retries != math.MaxInt {
-		t.Errorf("Retries = %d, want %d (saturated, not wrapped)", step.State.Retries, math.MaxInt)
+	seq.SetParams(NewParams(time.Second))
+	for range 2 {
+		if seq.Next() || seq.State() != state || draws != len(values) {
+			t.Fatalf("advanced after termination: state=%+v draws=%d", seq.State(), draws)
+		}
+		if reason, done := seq.Reason(); !done || reason != MaxRetriesExceeded {
+			t.Fatalf("terminal Reason() = (%v, %v)", reason, done)
+		}
 	}
 }

@@ -13,8 +13,7 @@ import "time"
 //	seq := libretry.NewSequence(params, jitter)
 //	transmit(message)
 //	for seq.Next() {
-//		time.Sleep(seq.RT())
-//		if responseReceived() {
+//		if waitForResponse(seq.RT()) {
 //			break
 //		}
 //		retransmit(message)
@@ -26,47 +25,45 @@ import "time"
 // A Sequence is not safe for concurrent use.
 type Sequence struct {
 	params Params
-	state  State
 	jitter JitterSource
-	rt     time.Duration
-	done   bool
-	reason Termination
+	step   Step
 }
 
 // NewSequence returns a Sequence starting from the zero State, ready for
 // its first Next call.
 func NewSequence(params Params, jitter JitterSource) *Sequence {
-	return &Sequence{params: params, jitter: jitter}
+	return NewSequenceFromState(params, State{}, jitter)
 }
 
-// Next advances the schedule by one Compute call. It reports true if the
-// caller should wait RT and then retransmit, or false if the schedule has
-// given up (see Reason) -- including on every call after the first false.
+// NewSequenceFromState starts a new Sequence with state as the previous
+// input to Compute. State records neither termination nor jitter position.
+// To continue a schedule exactly, checkpoint before termination and supply
+// the jitter source positioned at the next value.
+func NewSequenceFromState(params Params, state State, jitter JitterSource) *Sequence {
+	return &Sequence{params: params, jitter: jitter, step: Step{State: state}}
+}
+
+// Next advances the schedule by one Compute call. If true, wait up to RT
+// for a response and retransmit only on timeout. The first false records
+// the rejected candidate and its Reason. Later calls return false without
+// changing State or consuming jitter.
 func (s *Sequence) Next() bool {
-	if s.done {
-		return false
+	if !s.step.Done {
+		s.step = Compute(s.params, s.step.State, s.jitter)
 	}
-	step := Compute(s.params, s.state, s.jitter)
-	s.state = step.State
-	if step.Done {
-		s.reason = step.Reason
-		s.done = true
-		return false
-	}
-	s.rt = step.RT
-	return true
+	return !s.step.Done
 }
 
-// RT returns the retransmission timeout computed by the most recent Next
-// call. Meaningful only immediately after Next has returned true.
-func (s *Sequence) RT() time.Duration { return s.rt }
+// RT returns the timeout after a successful Next, or zero before the first
+// call and after termination.
+func (s *Sequence) RT() time.Duration { return s.step.RT }
 
 // Reason reports why the schedule gave up, and whether it has. It returns
 // (0, false) until Next has returned false.
-func (s *Sequence) Reason() (Termination, bool) { return s.reason, s.done }
+func (s *Sequence) Reason() (Termination, bool) { return s.step.Reason, s.step.Done }
 
-// State returns the current State, reflecting every Next call so far.
-func (s *Sequence) State() State { return s.state }
+// State returns the current State, including any rejected candidate.
+func (s *Sequence) State() State { return s.step.State }
 
 // SetParams re-keys the schedule for subsequent Next calls (SPEC.md §5.5),
 // most commonly in response to a server-advertised MRT. Accumulated State

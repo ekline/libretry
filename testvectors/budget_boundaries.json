@@ -1,0 +1,38 @@
+{
+  "name": "budget_boundaries",
+  "description": "Equality is allowed; exceeding both limits favors max_retries.",
+  "phases": [
+    {
+      "params": {
+        "initial_rt_ms": 1000,
+        "max_interval_ms": null,
+        "max_retries": 2,
+        "max_duration_ms": 3000
+      },
+      "jitter": [],
+      "expected": [
+        {
+          "kind": "wait",
+          "rt_ns": 1000000000,
+          "retries": 1,
+          "last_rt_ns": 1000000000,
+          "elapsed_ns": 1000000000
+        },
+        {
+          "kind": "wait",
+          "rt_ns": 2000000000,
+          "retries": 2,
+          "last_rt_ns": 2000000000,
+          "elapsed_ns": 3000000000
+        },
+        {
+          "kind": "giveup",
+          "reason": "max_retries",
+          "retries": 3,
+          "last_rt_ns": 4000000000,
+          "elapsed_ns": 7000000000
+        }
+      ]
+    }
+  ]
+}

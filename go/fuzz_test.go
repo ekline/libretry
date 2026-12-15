@@ -9,87 +9,64 @@ import (
 	"time"
 )
 
-// FuzzCompute checks properties of Compute that should hold for any
-// input, not just the hand-picked cases in the other tests and the
-// shared conformance vectors:
-//
-//   - Compute never panics.
-//   - Elapsed never decreases.
-//   - Retries increases by exactly 1, or stays saturated at math.MaxInt.
-//   - RT is never negative when the step is not Done.
-//   - The termination decision matches SPEC.md §5.4's order exactly.
-//
-// Run `go test -fuzz=FuzzCompute -fuzztime=30s` locally to fuzz beyond
-// the seed corpus; `go test ./...` (including in CI) only replays the
-// seeds below plus anything saved under testdata/fuzz/FuzzCompute/.
+// FuzzCompute checks candidate accounting, budget precedence, and NaN
+// equivalence. Run go test -fuzz=FuzzCompute -fuzztime=30s beyond the seeds.
 func FuzzCompute(f *testing.F) {
-	// Seed corpus: the hand-found edge cases from bounds-checking review,
-	// plus a routine case for contrast.
-	f.Add(int64(time.Second), int64(30*time.Second), 10, int64(60*time.Second), 0, int64(0), int64(0), 0.1)
-	f.Add(int64(math.MaxInt64), int64(0), -1, int64(0), 0, int64(0), int64(0), 0.0)
-	f.Add(int64(0), int64(0), -1, int64(0), 0, int64(0), int64(0), math.Inf(1))
-	f.Add(int64(0), int64(0), -1, int64(0), 0, int64(0), int64(0), math.NaN())
-	f.Add(int64(time.Second), int64(0), -1, int64(0), math.MaxInt, int64(time.Second), int64(time.Second), 0.0)
-	f.Add(int64(-time.Second), int64(-time.Second), -5, int64(-time.Second), -5, int64(-time.Second), int64(-time.Second), -1e300)
+	seed := func(p Params, s State, j float64) {
+		f.Add(int64(p.InitialRT), int64(p.MaxInterval), p.MaxRetries, int64(p.MaxDuration),
+			s.Retries, int64(s.LastRT), int64(s.Elapsed), j)
+	}
+	seed(NewParams(time.Second, WithMaxInterval(30*time.Second), WithMaxRetries(10), WithMaxDuration(time.Minute)), State{}, 0.1)
+	seed(NewParams(math.MaxInt64), State{}, 0)
+	seed(NewParams(0), State{}, math.Inf(1))
+	seed(NewParams(1<<53+1), State{}, math.NaN())
+	seed(NewParams(-1), State{}, -2)
+	seed(Params{MaxInterval: -1, MaxRetries: -5, MaxDuration: -1}, State{Retries: -5, LastRT: -1, Elapsed: -1}, -1e300)
+	seed(NewParams(1), State{Retries: math.MaxInt, LastRT: 1, Elapsed: math.MaxInt64}, 0)
+	seed(Params{MaxRetries: math.MaxInt, MaxDuration: math.MaxInt64}, State{Retries: math.MaxInt, LastRT: 1, Elapsed: math.MaxInt64}, 0)
+	seed(NewParams(1, WithMaxDuration(math.MaxInt64)), State{Elapsed: math.MaxInt64}, 0)
 
-	f.Fuzz(func(t *testing.T,
-		initialRTNs int64,
-		maxIntervalNs int64,
-		maxRetries int,
-		maxDurationNs int64,
-		prevRetries int,
-		prevLastRTNs int64,
-		prevElapsedNs int64,
-		jitter float64,
-	) {
+	f.Fuzz(func(t *testing.T, initial, interval int64, retries int, duration int64, count int, last, elapsed int64, j float64) {
 		params := Params{
-			InitialRT:   time.Duration(initialRTNs),
-			MaxInterval: time.Duration(maxIntervalNs),
-			MaxRetries:  maxRetries,
-			MaxDuration: time.Duration(maxDurationNs),
+			InitialRT:   time.Duration(initial),
+			MaxInterval: time.Duration(interval),
+			MaxRetries:  retries,
+			MaxDuration: time.Duration(duration),
 		}
-		prev := State{
-			Retries: prevRetries,
-			LastRT:  time.Duration(prevLastRTNs),
-			Elapsed: time.Duration(prevElapsedNs),
-		}
-
-		// Must never panic for any input; that alone is the primary
-		// property under test here (Go's fuzzer treats a panic as a
-		// failing input).
-		step := Compute(params, prev, JitterFunc(func() float64 { return jitter }))
-
-		if step.State.Elapsed < prev.Elapsed {
-			t.Fatalf("Elapsed decreased: %v -> %v", prev.Elapsed, step.State.Elapsed)
-		}
-
-		if prev.Retries == math.MaxInt {
-			if step.State.Retries != math.MaxInt {
-				t.Fatalf("Retries at MaxInt should stay saturated, got %d", step.State.Retries)
+		prev := State{Retries: count, LastRT: time.Duration(last), Elapsed: time.Duration(elapsed)}
+		step := Compute(params, prev, JitterFunc(func() float64 { return j }))
+		if math.IsNaN(j) {
+			if zero := Compute(params, prev, NewFixedJitter(nil)); step != zero {
+				t.Fatalf("NaN jitter: %+v, zero jitter: %+v", step, zero)
 			}
-		} else if step.State.Retries != prev.Retries+1 {
-			t.Fatalf("Retries = %d, want %d", step.State.Retries, prev.Retries+1)
 		}
 
-		if !step.Done && step.RT < 0 {
-			t.Fatalf("RT is negative: %v", step.RT)
+		rt := step.State.LastRT
+		if rt < 0 {
+			t.Fatalf("negative candidate: %v", rt)
 		}
-
-		wantMaxRetries := params.maxRetriesBounded() && step.State.Retries > params.MaxRetries
-		wantMaxDuration := !wantMaxRetries && params.maxDurationBounded() && step.State.Elapsed > params.MaxDuration
+		// With a nonnegative candidate, only overflow can decrease the sum.
+		sum := prev.Elapsed + rt
+		overflow := sum < prev.Elapsed
+		if overflow {
+			sum = math.MaxInt64
+		}
+		want := Step{RT: rt, State: State{Retries: count, LastRT: rt, Elapsed: sum}}
+		if count < math.MaxInt {
+			want.State.Retries++
+		}
 		switch {
-		case wantMaxRetries:
-			if !step.Done || step.Reason != MaxRetriesExceeded {
-				t.Fatalf("want GiveUp(MaxRetries), got Done=%v Reason=%v", step.Done, step.Reason)
-			}
-		case wantMaxDuration:
-			if !step.Done || step.Reason != MaxDurationExceeded {
-				t.Fatalf("want GiveUp(MaxDuration), got Done=%v Reason=%v", step.Done, step.Reason)
-			}
-		default:
-			if step.Done {
-				t.Fatalf("want Wait, got GiveUp(%v)", step.Reason)
-			}
+		case retries >= 0 && count >= retries:
+			want.Reason = MaxRetriesExceeded
+		case duration > 0 && (overflow || sum > params.MaxDuration):
+			want.Reason = MaxDurationExceeded
+		}
+		if want.Reason != notDone {
+			want.Done = true
+			want.RT = 0
+		}
+		if step != want {
+			t.Fatalf("got %+v, want %+v", step, want)
 		}
 	})
 }

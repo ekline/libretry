@@ -1,0 +1,41 @@
+{
+  "name": "half_nanosecond",
+  "description": "Separate multiply and add give 0.5ns, rounded to 1ns rather than zero.",
+  "phases": [
+    {
+      "params": {
+        "initial_rt_ms": 1,
+        "max_interval_ms": null,
+        "max_retries": null,
+        "max_duration_ms": null
+      },
+      "jitter": [
+        -0.9999995,
+        0.0
+      ],
+      "expected": [
+        {
+          "kind": "wait",
+          "rt_ns": 1,
+          "retries": 1,
+          "last_rt_ns": 1,
+          "elapsed_ns": 1
+        },
+        {
+          "kind": "wait",
+          "rt_ns": 2,
+          "retries": 2,
+          "last_rt_ns": 2,
+          "elapsed_ns": 3
+        },
+        {
+          "kind": "wait",
+          "rt_ns": 4,
+          "retries": 3,
+          "last_rt_ns": 4,
+          "elapsed_ns": 7
+        }
+      ]
+    }
+  ]
+}

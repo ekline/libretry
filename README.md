@@ -1,38 +1,35 @@
 # libretry
 
-A pure, sans-I/O retransmission backoff calculator, with parallel Go and Rust
-implementations sharing a single set of conformance test vectors.
+A sans-I/O retransmission backoff calculator with Go and Rust implementations
+and a shared [conformance suite](testvectors/README.md).
 
-The algorithm's shape (doubling-with-jitter, MRC/MRD bookkeeping) is drawn
-from [RFC 9915](https://www.rfc-editor.org/rfc/rfc9915) §15, but the library
-itself is protocol-agnostic: no DHCPv6, CoAP, TLS, or other protocol-specific
-behavior lives here. It's the arithmetic core that any retransmitting
-protocol can wrap.
-
-See [`SPEC.md`](./SPEC.md) for the full design specification.
+The library doubles the previous timeout, applies an optional cap and
+caller-supplied jitter, and checks retry and duration budgets. The algorithm
+is inspired by [RFC 9915 §15](https://www.rfc-editor.org/rfc/rfc9915#section-15)
+but implements no protocol-specific behavior. Your code sends messages,
+waits for responses, and handles cancellation.
 
 ## Quick start
 
-The core API is three plain types (`Params`, `State`, `Step`) plus one pure
-function (`compute`) -- see `SPEC.md` §4-6. Both languages also offer a
-small additive convenience layer (`SPEC.md` §11) that removes the most
-common boilerplate: constructing `Params` and threading `State` between
-calls by hand.
+Start with `Sequence` for a loop, or use `compute` (Go: `Compute`) to manage
+[`State` explicitly](SPEC.md#6-caller-pattern). These examples use zero
+jitter so the schedule is reproducible. The send and response functions
+stand for your application's I/O.
 
-**Rust:**
+**Rust** (`libretry`, Rust 1.70+, `no_std` + `alloc`):
 
 ```rust
-use libretry::{FixedJitter, Params, Sequence};
+use core::time::Duration;
+use libretry::{Params, Sequence};
 
 let params = Params::new(Duration::from_secs(1))
     .with_max_interval(Duration::from_secs(30))
     .with_max_retries(10);
-let mut seq = Sequence::new(params, FixedJitter::new(vec![0.0; 11]));
+let mut seq = Sequence::new(params, || 0.0);
 
 transmit(&msg);
-for rt in &mut seq {
-    sleep(rt);
-    if got_response() {
+for timeout in &mut seq {
+    if wait_for_response(timeout) {
         break;
     }
     retransmit(&msg);
@@ -42,120 +39,102 @@ if let Some(reason) = seq.reason() {
 }
 ```
 
-**Go:**
+**Go** (`import "github.com/ekline/libretry/go"`, Go 1.22+):
 
 ```go
 params := libretry.NewParams(time.Second,
     libretry.WithMaxInterval(30*time.Second),
     libretry.WithMaxRetries(10),
 )
-seq := libretry.NewSequence(params, libretry.NewFixedJitter(make([]float64, 11)))
+seq := libretry.NewSequence(params, libretry.NewFixedJitter(nil))
 
 transmit(msg)
 for seq.Next() {
-    time.Sleep(seq.RT())
-    if gotResponse() {
-        break
+    timer := time.NewTimer(seq.RT())
+    select {
+    case <-ctx.Done():
+        timer.Stop()
+        return ctx.Err()
+    case <-response:
+        timer.Stop()
+        return nil
+    case <-timer.C:
+        retransmit(msg)
     }
-    retransmit(msg)
 }
 if reason, gaveUp := seq.Reason(); gaveUp {
     log.Printf("gave up: %v", reason)
 }
 ```
 
-Neither `Sequence` nor `NewSequence` does any I/O, scheduling, or sleeping
-themselves -- they only remove the manual `State`-threading boilerplate: it
-is still the caller's job to sleep, send, and detect a response.
+A give-up means **no more retransmissions**. Your protocol decides whether
+and how long to listen for a response to the last send.
 
-## `retry`: a small CLI, in the spirit of `seq`
+### Choosing a schedule
 
-A Rust-only, `seq`-like command-line tool for manually inspecting a
-`Params` configuration -- prints the computed retransmission timeouts,
-one per line:
+- Constructors default to **unbounded** retries. In Go, a `Params{}` literal
+  instead has `MaxRetries: 0`, which permits no retries.
+- The first base is always the initial interval. Later bases are capped
+  **before** jitter, so the returned timeout can exceed the cap.
+- A jitter value of `0.1` adds 10% to the base. Supply a closure (Go:
+  `libretry.JitterFunc`), use `FixedJitter` to replay samples, or use
+  `UniformJitter` with your RNG (Rust: enable the `rand` feature).
+- **Once a timeout reaches zero, subsequent timeouts stay zero.** A duration
+  budget alone cannot stop immediate retries. Use a finite retry limit if
+  the initial interval, jitter, or rounding can produce zero.
+- Time budgets count computed delays, not wall-clock time. The state after
+  give-up includes the rejected candidate and its jitter draw. Do not use
+  that state's retry count as a count of actual sends.
+
+To change a limit in flight, call `set_params` / `SetParams`. To resume a
+checkpoint, use `Sequence::from_state(params, state, jitter)` or
+`libretry.NewSequenceFromState(params, state, jitter)`. Save the state
+before termination and restore the jitter source at its next draw. The
+[specification](SPEC.md) describes the arithmetic and checkpoint semantics.
+
+## `retry` CLI
+
+From the repository root, run the tool directly or install it:
 
 ```sh
-$ retry 1000 --max-interval-ms 30000 --max-retries 10
+cargo run --manifest-path rust/Cargo.toml --locked --features cli -- 1000 -n 3
+cargo install --path rust --locked --features cli
+```
+
+```console
+$ retry 1000 --max-interval-ms 30000 --max-retries 5
 1000
 2000
 4000
 8000
 16000
-30000
-30000
-30000
-30000
-30000
 retry: gave up: MaxRetries
 ```
 
-(the last line is printed to stderr, not stdout, so it doesn't interfere
-with piping the durations elsewhere)
+Timeouts go to stdout in whole milliseconds, the optional give-up reason
+to stderr. Use `-H` to see submillisecond precision, `-n` to cap output
+(default 20), or `--jitter -0.1,0.2` to replay samples. Run `retry --help`
+for all options. Only the `cli` feature pulls in Clap.
 
-Only built with `--features cli` (see `SPEC.md` §13), so the default
-build stays dependency-free. Run `retry --help` for the full option list.
+## Building and testing
 
-## Repository layout
-
-```
-/
-├── SPEC.md                # design specification
-├── LICENSE                # MIT
-├── Makefile                # `make check` etc. -- see Building & testing below
-├── testvectors/           # shared conformance test vectors (JSON) + generator
-├── go/                     # Go implementation (module github.com/ekline/libretry/go)
-└── rust/                   # Rust implementation (crate `libretry`)
-```
-
-## Building & testing
-
-Run everything CI runs, from the repo root:
+The libraries in `go/` and `rust/` have no default third-party dependencies.
+For development use current stable Go and Rust with rustfmt and Clippy,
+Python 3.9+, Make, and `timeout`. The pinned Staticcheck tool requires Go
+1.26+ to build; the locked Rust CLI and test dependencies require Rust 1.85+.
+These are not library requirements.
 
 ```sh
-make setup   # one-time: installs staticcheck
-make check   # go-check + rust-check
+make setup       # optional: cache the pinned Go tool
+make check       # vectors, formatting, linting, tests and Rust feature combinations
+make check-all   # also run 30s of Go fuzzing and 100k cases per Rust property
+make help        # individual targets
 ```
 
-CI (`.github/workflows/go.yml`, `.github/workflows/rust.yml`) invokes these
-same `make` targets, so there's exactly one copy of each command -- running
-`make check` locally *is* what CI runs, not just something kept in sync
-with it by hand. `make help` lists every target, including the finer-grained
-ones (`make go-vet`, `make rust-clippy`, `make rust-test-rand`, etc.) for
-running a single piece while iterating.
-
-Both languages' test suites include a conformance test that replays every
-`testvectors/*.json` file against `compute` and checks exact agreement; see
-[`testvectors/README.md`](./testvectors/README.md) for the vector schema.
-CI scopes each workflow to the parts of the repo that changed, and bounds
-every test run (`go test -timeout 60s`; `timeout 60 cargo test`) so an
-accidental infinite loop fails fast instead of hanging the job.
-
-They also include property/fuzz tests for invariants that must hold for
-*any* input (never panics, `Elapsed` never decreases, `Retries` saturates
-instead of overflowing, NaN jitter behaves like `0.0`) -- see `SPEC.md`
-§12. `make check` only runs the fast, seeded versions of these; for a
-deeper local search:
-
-```sh
-make go-fuzz             # extended Go fuzzing, 30s
-make rust-proptest-deep  # 100k proptest cases
-```
-
-### Without `make`
-
-```sh
-cd go && go vet ./... && gofmt -l . && staticcheck ./... && go test ./... -timeout 60s
-cd rust && cargo fmt -- --check && cargo clippy --all-targets -- -D warnings && cargo clippy --all-targets --features rand -- -D warnings && timeout 60 cargo test && timeout 60 cargo test --features rand
-```
-
-## Status
-
-Both implementations are complete per `SPEC.md`, pass the shared
-conformance suite, and have property/fuzz test coverage (§12). All of the
-spec's original open design questions are settled: naming (§2), the
-convenience API's intentionally narrow scope (§11.1, §11.2), and the
-`retry` CLI (§13).
+CI also tests Go 1.22 and checks the Rust library on 1.70 with and without
+`rand`. `make vectors-check` verifies the checked-in JSON against the Python
+generator without rewriting it. Neither library's tests require Python.
 
 ## License
 
-MIT. See [`LICENSE`](./LICENSE).
+MIT. See [LICENSE](LICENSE).

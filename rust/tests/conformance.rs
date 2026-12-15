@@ -1,166 +1,118 @@
 // Copyright (c) 2026 Erik Kline
 // SPDX-License-Identifier: MIT
 
-//! Replays the shared `testvectors/*.json` files against `libretry::compute`
-//! and asserts exact agreement, mirroring `go/conformance_test.go`.
+//! Replay the shared schedules and compare complete steps at nanosecond precision.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+use libretry::{compute, FixedJitter, Params, State, Step, Termination};
 use serde::Deserialize;
 
-use libretry::{compute, FixedJitter, Params, State, Step, Termination};
-
-/// Mirrors the schema documented in `testvectors/README.md`.
-#[derive(Debug, Deserialize)]
-struct VectorFile {
-    #[allow(dead_code)]
-    name: String,
-    #[allow(dead_code)]
-    description: String,
-    phases: Vec<VectorPhase>,
+#[derive(Deserialize)]
+struct Vector {
+    phases: Vec<Phase>,
 }
 
-#[derive(Debug, Deserialize)]
-struct VectorPhase {
+#[derive(Deserialize)]
+struct Phase {
     params: VectorParams,
     jitter: Vec<f64>,
-    expected: Vec<VectorExpect>,
+    expected: Vec<Expected>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct VectorParams {
-    initial_rt_ms: i64,
-    max_interval_ms: Option<i64>,
-    max_retries: Option<i64>,
-    max_duration_ms: Option<i64>,
+    initial_rt_ms: u64,
+    max_interval_ms: Option<u64>,
+    max_retries: Option<u64>,
+    max_duration_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct VectorExpect {
-    kind: String,
-    rt_ms: Option<i64>,
-    reason: Option<String>,
-    retries: i64,
-    last_rt_ms: i64,
-    elapsed_ms: i64,
-}
-
-fn ms(n: i64) -> Duration {
-    Duration::from_millis(n as u64)
-}
-
-impl VectorParams {
-    fn to_params(&self) -> Params {
-        Params {
-            initial_rt: ms(self.initial_rt_ms),
-            max_interval: self.max_interval_ms.map(ms),
-            max_retries: self.max_retries.map(|n| n as u64),
-            max_duration: self.max_duration_ms.map(ms),
+impl From<VectorParams> for Params {
+    fn from(p: VectorParams) -> Self {
+        Self {
+            initial_rt: Duration::from_millis(p.initial_rt_ms),
+            max_interval: p.max_interval_ms.map(Duration::from_millis),
+            max_retries: p.max_retries,
+            max_duration: p.max_duration_ms.map(Duration::from_millis),
         }
     }
 }
 
-fn vector_paths() -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testvectors");
-    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("reading {}: {}", dir.display(), e))
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    paths.sort();
-    assert!(
-        !paths.is_empty(),
-        "no test vectors found under {} -- did generate.py run?",
-        dir.display()
-    );
-    paths
+#[derive(Deserialize)]
+struct Expected {
+    #[serde(flatten)]
+    action: Action,
+    retries: u64,
+    last_rt_ns: u64,
+    elapsed_ns: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Action {
+    Wait { rt_ns: u64 },
+    GiveUp { reason: Reason },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    MaxRetries,
+    MaxDuration,
+}
+
+impl Expected {
+    fn step(self) -> Step {
+        let state = State {
+            retries: self.retries,
+            last_rt: Duration::from_nanos(self.last_rt_ns),
+            elapsed: Duration::from_nanos(self.elapsed_ns),
+        };
+        match self.action {
+            Action::Wait { rt_ns } => Step::Wait {
+                rt: Duration::from_nanos(rt_ns),
+                state,
+            },
+            Action::GiveUp { reason } => Step::GiveUp {
+                reason: match reason {
+                    Reason::MaxRetries => Termination::MaxRetries,
+                    Reason::MaxDuration => Termination::MaxDuration,
+                },
+                state,
+            },
+        }
+    }
 }
 
 #[test]
 fn conformance() {
-    let mut failures = Vec::new();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testvectors");
+    let mut paths: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "no vectors in {}", dir.display());
 
-    for path in vector_paths() {
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let raw =
-            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
-        let doc: VectorFile = serde_json::from_str(&raw)
-            .unwrap_or_else(|e| panic!("parse {}: {}", path.display(), e));
-
+    for path in paths {
+        let name = path.display();
+        let vector: Vector = serde_json::from_slice(&fs::read(&path).unwrap())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!vector.phases.is_empty(), "{name}: no phases");
         let mut state = State::default();
-
-        for (pi, phase) in doc.phases.iter().enumerate() {
-            let params = phase.params.to_params();
-            let mut jitter = FixedJitter::new(phase.jitter.clone());
-
-            for (ei, want) in phase.expected.iter().enumerate() {
+        for (pi, phase) in vector.phases.into_iter().enumerate() {
+            let params = phase.params.into();
+            let mut jitter = FixedJitter::new(phase.jitter);
+            assert!(!phase.expected.is_empty(), "{name} phase {pi}: no steps");
+            for (i, expected) in phase.expected.into_iter().enumerate() {
                 let step = compute(&params, state, &mut jitter);
+                assert_eq!(step, expected.step(), "{name} phase {pi} step {i}");
                 state = step.state();
-                let label = format!("{name} phase {pi} entry {ei}");
-
-                match (&step, want.kind.as_str()) {
-                    (Step::Wait { rt, .. }, "wait") => {
-                        let want_rt = want.rt_ms.unwrap_or_else(|| {
-                            panic!("{label}: vector missing rt_ms for kind=wait")
-                        });
-                        if rt.as_millis() as i64 != want_rt {
-                            failures.push(format!(
-                                "{label}: rt = {}ms, want {}ms",
-                                rt.as_millis(),
-                                want_rt
-                            ));
-                        }
-                    }
-                    (Step::GiveUp { reason, .. }, "giveup") => {
-                        let want_reason = want.reason.as_deref().unwrap_or_else(|| {
-                            panic!("{label}: vector missing reason for kind=giveup")
-                        });
-                        let got_reason = match reason {
-                            Termination::MaxRetries => "max_retries",
-                            Termination::MaxDuration => "max_duration",
-                            _ => "unknown",
-                        };
-                        if got_reason != want_reason {
-                            failures.push(format!(
-                                "{label}: reason = {got_reason}, want {want_reason}"
-                            ));
-                        }
-                    }
-                    (got, kind) => {
-                        failures.push(format!("{label}: got {got:?}, want kind={kind}"));
-                    }
-                }
-
-                if state.retries as i64 != want.retries {
-                    failures.push(format!(
-                        "{label}: retries = {}, want {}",
-                        state.retries, want.retries
-                    ));
-                }
-                if state.last_rt.as_millis() as i64 != want.last_rt_ms {
-                    failures.push(format!(
-                        "{label}: last_rt = {}ms, want {}ms",
-                        state.last_rt.as_millis(),
-                        want.last_rt_ms
-                    ));
-                }
-                if state.elapsed.as_millis() as i64 != want.elapsed_ms {
-                    failures.push(format!(
-                        "{label}: elapsed = {}ms, want {}ms",
-                        state.elapsed.as_millis(),
-                        want.elapsed_ms
-                    ));
-                }
             }
         }
     }
-
-    assert!(
-        failures.is_empty(),
-        "conformance failures:\n{}",
-        failures.join("\n")
-    );
 }

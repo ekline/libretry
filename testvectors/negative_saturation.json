@@ -1,6 +1,6 @@
 {
   "name": "negative_saturation",
-  "description": "IRT=1s, a single jitter value of -1.5 (base + base*-1.5 = -500ms), which must saturate to rt=0 rather than go negative.",
+  "description": "Once a negative result clamps to zero, even positive jitter cannot restore it.",
   "phases": [
     {
       "params": {
@@ -10,15 +10,30 @@
         "max_duration_ms": null
       },
       "jitter": [
-        -1.5
+        -1.5,
+        0.5
       ],
       "expected": [
         {
           "kind": "wait",
-          "rt_ms": 0,
+          "rt_ns": 0,
           "retries": 1,
-          "last_rt_ms": 0,
-          "elapsed_ms": 0
+          "last_rt_ns": 0,
+          "elapsed_ns": 0
+        },
+        {
+          "kind": "wait",
+          "rt_ns": 0,
+          "retries": 2,
+          "last_rt_ns": 0,
+          "elapsed_ns": 0
+        },
+        {
+          "kind": "wait",
+          "rt_ns": 0,
+          "retries": 3,
+          "last_rt_ns": 0,
+          "elapsed_ns": 0
         }
       ]
     }

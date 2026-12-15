@@ -28,9 +28,11 @@ use libretry::{FixedJitter, Params, Sequence};
 #[command(name = "retry", version)]
 struct Args {
     /// Initial retransmission timeout, in milliseconds (RFC 9915 IRT).
+    /// Once a timeout reaches zero, all subsequent timeouts remain zero.
     initial_rt_ms: u64,
 
-    /// MRT: cap on the pre-jitter base interval, in milliseconds.
+    /// MRT: cap the base interval in milliseconds only after the initial
+    /// timeout and before applying jitter.
     #[arg(long, value_name = "MS")]
     max_interval_ms: Option<u64>,
 
@@ -45,7 +47,12 @@ struct Args {
 
     /// Comma-separated jitter values to replay; repeats the last value
     /// forever once exhausted. Default: 0.0 (no jitter).
-    #[arg(long, value_delimiter = ',', value_name = "F,F,...")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        allow_hyphen_values = true,
+        value_name = "F,F,..."
+    )]
     jitter: Vec<f64>,
 
     /// Stop after this many lines, even if the schedule is unbounded.
@@ -59,61 +66,38 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    match run(args, io::BufWriter::new(io::stdout().lock())) {
+        Ok(()) => ExitCode::SUCCESS,
+        // A downstream reader (e.g. `head`) can close during a write or flush.
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("retry: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let mut params = Params::new(Duration::from_millis(args.initial_rt_ms));
-    if let Some(ms) = args.max_interval_ms {
-        params = params.with_max_interval(Duration::from_millis(ms));
-    }
-    if let Some(n) = args.max_retries {
-        params = params.with_max_retries(n);
-    }
-    if let Some(ms) = args.max_duration_ms {
-        params = params.with_max_duration(Duration::from_millis(ms));
-    }
-
-    let jitter_values = if args.jitter.is_empty() {
-        vec![0.0]
-    } else {
-        args.jitter
+fn run(args: Args, mut out: impl Write) -> io::Result<()> {
+    let params = Params {
+        initial_rt: Duration::from_millis(args.initial_rt_ms),
+        max_interval: args.max_interval_ms.map(Duration::from_millis),
+        max_retries: args.max_retries,
+        max_duration: args.max_duration_ms.map(Duration::from_millis),
     };
-    let mut seq = Sequence::new(params, FixedJitter::new(jitter_values));
+    let mut seq = Sequence::new(params, FixedJitter::new(args.jitter));
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-    let mut printed: u32 = 0;
-
-    for rt in &mut seq {
-        let line = if args.human {
-            format!("{rt:?}\n")
+    for rt in seq.by_ref().take(args.count as usize) {
+        if args.human {
+            writeln!(out, "{rt:?}")?;
         } else {
-            format!("{}\n", rt.as_millis())
-        };
-        if let Err(e) = out.write_all(line.as_bytes()) {
-            // A pipe closed downstream (e.g. `retry ... | head`) is not
-            // an error worth reporting -- seq and friends exit quietly.
-            if e.kind() == ErrorKind::BrokenPipe {
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("retry: {e}");
-            return ExitCode::FAILURE;
-        }
-        printed += 1;
-        if printed >= args.count {
-            break;
+            writeln!(out, "{}", rt.as_millis())?;
         }
     }
-
-    if let Err(e) = out.flush() {
-        if e.kind() != ErrorKind::BrokenPipe {
-            eprintln!("retry: {e}");
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
-    }
+    out.flush()?;
 
     if let Some(reason) = seq.reason() {
         eprintln!("retry: gave up: {reason:?}");
     }
 
-    ExitCode::SUCCESS
+    Ok(())
 }
