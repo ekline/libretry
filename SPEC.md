@@ -256,9 +256,11 @@ The root `Makefile` owns the commands. `make check` runs `vectors-check`,
 - Go: formatting, vet, pinned Staticcheck and tests.
 - Rust: formatting, Clippy with warnings denied and tests with default,
   `rand`, `cli` and combined features. Use the checked-in lockfile.
-- Bound ordinary test runs at 60 seconds. Language-specific changes run
-  that language's workflow; shared vectors, docs, Makefile and workflow
-  changes trigger both workflows.
+- Bound ordinary test runs at 60 seconds.
+- Each language's workflow watches its own source tree and workflow file
+  (`go/` and `.github/workflows/go.yml` for Go, `rust/` and
+  `.github/workflows/rust.yml` for Rust). Both also watch `testvectors/`,
+  `SPEC.md`, `README.md` and `Makefile`.
 
 ## 10. SemVer
 

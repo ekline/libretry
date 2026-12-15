@@ -9,7 +9,7 @@ on:
       - "SPEC.md"
       - "README.md"
       - "Makefile"
-      - ".github/workflows/*.yml"
+      - ".github/workflows/go.yml"
   pull_request:
     paths: *go-paths
 
