@@ -1,6 +1,6 @@
 {
   "name": "dhcpv6_solicit",
-  "description": "DHCPv6 Solicit-shaped schedule: IRT=1s, MRT=1h, unbounded MRC/MRD, 16 PCG32-derived uniform jitter samples in [-0.1, 0.1]. All calls are expected to succeed (no termination).",
+  "description": "Solicit-shaped schedule with 16 seeded PCG32 samples.",
   "phases": [
     {
       "params": {
@@ -30,115 +30,115 @@
       "expected": [
         {
           "kind": "wait",
-          "rt_ms": 999,
+          "rt_ns": 999572000,
           "retries": 1,
-          "last_rt_ms": 999,
-          "elapsed_ms": 999
+          "last_rt_ns": 999572000,
+          "elapsed_ns": 999572000
         },
         {
           "kind": "wait",
-          "rt_ms": 2003,
+          "rt_ns": 2003078315,
           "retries": 2,
-          "last_rt_ms": 2003,
-          "elapsed_ms": 3002
+          "last_rt_ns": 2003078315,
+          "elapsed_ns": 3002650315
         },
         {
           "kind": "wait",
-          "rt_ms": 4148,
+          "rt_ns": 4148779812,
           "retries": 3,
-          "last_rt_ms": 4148,
-          "elapsed_ms": 7151
+          "last_rt_ns": 4148779812,
+          "elapsed_ns": 7151430127
         },
         {
           "kind": "wait",
-          "rt_ms": 7829,
+          "rt_ns": 7829934056,
           "retries": 4,
-          "last_rt_ms": 7829,
-          "elapsed_ms": 14981
+          "last_rt_ns": 7829934056,
+          "elapsed_ns": 14981364183
         },
         {
           "kind": "wait",
-          "rt_ms": 16528,
+          "rt_ns": 16528333078,
           "retries": 5,
-          "last_rt_ms": 16528,
-          "elapsed_ms": 31509
+          "last_rt_ns": 16528333078,
+          "elapsed_ns": 31509697261
         },
         {
           "kind": "wait",
-          "rt_ms": 35496,
+          "rt_ns": 35496446458,
           "retries": 6,
-          "last_rt_ms": 35496,
-          "elapsed_ms": 67006
+          "last_rt_ns": 35496446458,
+          "elapsed_ns": 67006143719
         },
         {
           "kind": "wait",
-          "rt_ms": 67212,
+          "rt_ns": 67212379382,
           "retries": 7,
-          "last_rt_ms": 67212,
-          "elapsed_ms": 134218
+          "last_rt_ns": 67212379382,
+          "elapsed_ns": 134218523101
         },
         {
           "kind": "wait",
-          "rt_ms": 139390,
+          "rt_ns": 139390274928,
           "retries": 8,
-          "last_rt_ms": 139390,
-          "elapsed_ms": 273608
+          "last_rt_ns": 139390274928,
+          "elapsed_ns": 273608798029
         },
         {
           "kind": "wait",
-          "rt_ms": 251529,
+          "rt_ns": 251529472327,
           "retries": 9,
-          "last_rt_ms": 251529,
-          "elapsed_ms": 525138
+          "last_rt_ns": 251529472327,
+          "elapsed_ns": 525138270356
         },
         {
           "kind": "wait",
-          "rt_ms": 525574,
+          "rt_ns": 525574353840,
           "retries": 10,
-          "last_rt_ms": 525574,
-          "elapsed_ms": 1050712
+          "last_rt_ns": 525574353840,
+          "elapsed_ns": 1050712624196
         },
         {
           "kind": "wait",
-          "rt_ms": 1147985,
+          "rt_ns": 1147985782375,
           "retries": 11,
-          "last_rt_ms": 1147985,
-          "elapsed_ms": 2198698
+          "last_rt_ns": 1147985782375,
+          "elapsed_ns": 2198698406571
         },
         {
           "kind": "wait",
-          "rt_ms": 2177237,
+          "rt_ns": 2177237691251,
           "retries": 12,
-          "last_rt_ms": 2177237,
-          "elapsed_ms": 4375936
+          "last_rt_ns": 2177237691251,
+          "elapsed_ns": 4375936097822
         },
         {
           "kind": "wait",
-          "rt_ms": 3719404,
+          "rt_ns": 3719404800000,
           "retries": 13,
-          "last_rt_ms": 3719404,
-          "elapsed_ms": 8095340
+          "last_rt_ns": 3719404800000,
+          "elapsed_ns": 8095340897822
         },
         {
           "kind": "wait",
-          "rt_ms": 3905413,
+          "rt_ns": 3905413200000,
           "retries": 14,
-          "last_rt_ms": 3905413,
-          "elapsed_ms": 12000754
+          "last_rt_ns": 3905413200000,
+          "elapsed_ns": 12000754097822
         },
         {
           "kind": "wait",
-          "rt_ms": 3475000,
+          "rt_ns": 3475000800000,
           "retries": 15,
-          "last_rt_ms": 3475000,
-          "elapsed_ms": 15475754
+          "last_rt_ns": 3475000800000,
+          "elapsed_ns": 15475754897822
         },
         {
           "kind": "wait",
-          "rt_ms": 3512577,
+          "rt_ns": 3512577600000,
           "retries": 16,
-          "last_rt_ms": 3512577,
-          "elapsed_ms": 18988332
+          "last_rt_ns": 3512577600000,
+          "elapsed_ns": 18988332497822
         }
       ]
     }

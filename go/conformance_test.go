@@ -11,115 +11,86 @@ import (
 	"time"
 )
 
-// vectorFile mirrors the schema documented in testvectors/README.md.
+// Inputs use milliseconds; results are exact integer nanoseconds.
 type vectorFile struct {
-	Name        string        `json:"name"`
-	Description string        `json:"description"`
-	Phases      []vectorPhase `json:"phases"`
-}
-
-type vectorPhase struct {
-	Params   vectorParams   `json:"params"`
-	Jitter   []float64      `json:"jitter"`
-	Expected []vectorExpect `json:"expected"`
+	Phases []struct {
+		Params   vectorParams   `json:"params"`
+		Jitter   []float64      `json:"jitter"`
+		Expected []vectorExpect `json:"expected"`
+	} `json:"phases"`
 }
 
 type vectorParams struct {
-	InitialRTMs   int64  `json:"initial_rt_ms"`
-	MaxIntervalMs *int64 `json:"max_interval_ms"`
-	MaxRetries    *int64 `json:"max_retries"`
-	MaxDurationMs *int64 `json:"max_duration_ms"`
-}
-
-type vectorExpect struct {
-	Kind      string  `json:"kind"`
-	RTMs      *int64  `json:"rt_ms"`
-	Reason    *string `json:"reason"`
-	Retries   int64   `json:"retries"`
-	LastRTMs  int64   `json:"last_rt_ms"`
-	ElapsedMs int64   `json:"elapsed_ms"`
+	InitialRTMs   int64 `json:"initial_rt_ms"`
+	MaxIntervalMs int64 `json:"max_interval_ms"`
+	MaxRetries    *int  `json:"max_retries"`
+	MaxDurationMs int64 `json:"max_duration_ms"`
 }
 
 func (p vectorParams) toParams() Params {
-	params := Params{
-		InitialRT:  time.Duration(p.InitialRTMs) * time.Millisecond,
-		MaxRetries: -1,
-	}
-	if p.MaxIntervalMs != nil {
-		params.MaxInterval = time.Duration(*p.MaxIntervalMs) * time.Millisecond
-	}
+	params := NewParams(time.Duration(p.InitialRTMs) * time.Millisecond)
+	params.MaxInterval = time.Duration(p.MaxIntervalMs) * time.Millisecond
+	params.MaxDuration = time.Duration(p.MaxDurationMs) * time.Millisecond
 	if p.MaxRetries != nil {
-		params.MaxRetries = int(*p.MaxRetries)
-	}
-	if p.MaxDurationMs != nil {
-		params.MaxDuration = time.Duration(*p.MaxDurationMs) * time.Millisecond
+		params.MaxRetries = *p.MaxRetries
 	}
 	return params
+}
+
+type vectorExpect struct {
+	Kind    string         `json:"kind"`
+	RT      *time.Duration `json:"rt_ns"`
+	Reason  string         `json:"reason"`
+	Retries int            `json:"retries"`
+	LastRT  time.Duration  `json:"last_rt_ns"`
+	Elapsed time.Duration  `json:"elapsed_ns"`
 }
 
 func TestConformance(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("..", "testvectors", "*.json"))
 	if err != nil {
-		t.Fatalf("glob testvectors: %v", err)
+		t.Fatal(err)
 	}
 	if len(paths) == 0 {
-		t.Fatal("no test vectors found under ../testvectors -- did generate.py run?")
+		t.Fatal("no vectors under ../testvectors")
 	}
-
 	for _, path := range paths {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			raw, err := os.ReadFile(path)
 			if err != nil {
-				t.Fatalf("read %s: %v", path, err)
+				t.Fatal(err)
 			}
 			var vf vectorFile
 			if err := json.Unmarshal(raw, &vf); err != nil {
-				t.Fatalf("unmarshal %s: %v", path, err)
+				t.Fatal(err)
 			}
-
+			if len(vf.Phases) == 0 {
+				t.Fatal("no phases")
+			}
 			state := State{}
 			for pi, phase := range vf.Phases {
 				params := phase.Params.toParams()
 				jitter := NewFixedJitter(phase.Jitter)
-
-				for ei, want := range phase.Expected {
-					step := Compute(params, state, jitter)
-					state = step.State
-
-					switch want.Kind {
-					case "wait":
-						if step.Done {
-							t.Fatalf("phase %d entry %d: got Done=true (reason %v), want Wait", pi, ei, step.Reason)
-						}
-						if want.RTMs == nil {
-							t.Fatalf("phase %d entry %d: vector missing rt_ms for kind=wait", pi, ei)
-						}
-						if got := step.RT.Milliseconds(); got != *want.RTMs {
-							t.Errorf("phase %d entry %d: RT = %dms, want %dms", pi, ei, got, *want.RTMs)
-						}
-					case "giveup":
-						if !step.Done {
-							t.Fatalf("phase %d entry %d: got Done=false, want GiveUp", pi, ei)
-						}
-						if want.Reason == nil {
-							t.Fatalf("phase %d entry %d: vector missing reason for kind=giveup", pi, ei)
-						}
-						if got := step.Reason.String(); got != *want.Reason {
-							t.Errorf("phase %d entry %d: Reason = %q, want %q", pi, ei, got, *want.Reason)
-						}
+				if len(phase.Expected) == 0 {
+					t.Fatalf("phase %d: no steps", pi)
+				}
+				for i, expected := range phase.Expected {
+					got := Compute(params, state, jitter)
+					want := Step{State: State{Retries: expected.Retries, LastRT: expected.LastRT, Elapsed: expected.Elapsed}}
+					switch {
+					case expected.Kind == "wait" && expected.RT != nil:
+						want.RT = *expected.RT
+					case expected.Kind == "giveup" && expected.Reason == "max_retries":
+						want.Done, want.Reason = true, MaxRetriesExceeded
+					case expected.Kind == "giveup" && expected.Reason == "max_duration":
+						want.Done, want.Reason = true, MaxDurationExceeded
 					default:
-						t.Fatalf("phase %d entry %d: unknown kind %q", pi, ei, want.Kind)
+						t.Fatalf("phase %d step %d: invalid expectation %+v", pi, i, expected)
 					}
-
-					if got := int64(step.State.Retries); got != want.Retries {
-						t.Errorf("phase %d entry %d: Retries = %d, want %d", pi, ei, got, want.Retries)
+					if got != want {
+						t.Fatalf("phase %d step %d: got %+v, want %+v", pi, i, got, want)
 					}
-					if got := step.State.LastRT.Milliseconds(); got != want.LastRTMs {
-						t.Errorf("phase %d entry %d: LastRT = %dms, want %dms", pi, ei, got, want.LastRTMs)
-					}
-					if got := step.State.Elapsed.Milliseconds(); got != want.ElapsedMs {
-						t.Errorf("phase %d entry %d: Elapsed = %dms, want %dms", pi, ei, got, want.ElapsedMs)
-					}
+					state = got.State
 				}
 			}
 		})

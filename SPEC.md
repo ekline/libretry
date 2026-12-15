@@ -1,431 +1,344 @@
 # libretry: Specification
 
-A pure, sans-I/O retransmission backoff calculator with parallel implementations in Go and Rust, sharing a single set of conformance test vectors.
-
 ## 1. Overview
 
-This library computes how long a caller should wait before each retransmission of a previously-sent message, given immutable parameters and a previous state. The shape of the parameters and the doubling-with-jitter algorithm are drawn from RFC 9915 §15, but the library is **generic over protocol**: it has no DHCPv6, CoAP, TLS, or other protocol-specific behavior. It is the arithmetic core that any retransmitting protocol can wrap.
+`libretry` calculates the next retransmission timeout (RT) for a message
+already sent by the caller. Its parameters and doubling-with-jitter shape
+are inspired by [RFC 9915 §15](https://www.rfc-editor.org/rfc/rfc9915#section-15).
+It does not implement any specific protocol's complete retransmission rules.
 
-### What the library does
-
-- Computes one retransmission timeout per call.
-- Tracks the scheduled (not wall-clock) elapsed time across retransmissions, for MRD enforcement.
-- Reports termination (max retries exhausted, max duration exhausted) as part of the return value.
-- Accepts a caller-supplied jitter source, allowing both production randomness and deterministic test replay.
-
-### What the library does not do
-
-- Send, schedule, sleep, or perform any I/O.
-- Generate randomness or read the clock internally.
-- Handle the initial transmission of a message — that is the caller's first action, before any compute call.
-- Implement protocol-specific behavior (DHCPv6 Solicit's first-message delay, RC=0 special case, Elapsed Time option encoding, message validation, etc.).
-- Enforce rate limiting (RFC 9915 §14.1 is a separate concern, out of scope here).
-- Persist state across process restarts (callers serialize `State` themselves if needed).
-- Manage multi-interface state.
+The library returns either a wait instruction or a give-up reason. It does
+not send, schedule, sleep, read a clock, generate entropy, persist state,
+rate-limit callers, or decide how to handle late responses. The caller
+supplies jitter and decides when to invoke the calculation.
 
 ## 2. Repository
 
-Single repository, two language implementations, shared test vectors.
+[github.com/ekline/libretry](https://github.com/ekline/libretry) contains:
 
-```
-/
-├── README.md
-├── SPEC.md                # this document
-├── LICENSE                # MIT
-├── Makefile                # shared CI/local commands; see §9
-├── testvectors/
-│   ├── README.md
-│   └── *.json
-├── go/
-│   ├── go.mod
-│   ├── libretry.go
-│   ├── sequence.go
-│   ├── libretry_test.go
-│   ├── fuzz_test.go
-│   └── conformance_test.go
-└── rust/
-    ├── Cargo.toml
-    ├── src/
-    │   ├── lib.rs
-    │   ├── sequence.rs
-    │   └── main.rs         # `retry` CLI; only built with --features cli
-    └── tests/
-        ├── basics.rs
-        ├── sequence.rs
-        ├── properties.rs
-        ├── cli.rs
-        └── conformance.rs
-```
+- `go/`: Go module `github.com/ekline/libretry/go`, package `libretry`.
+- `rust/`: Rust crate `libretry` and optional `retry` CLI.
+- `testvectors/`: shared JSON schedules and their Python generator.
+- `Makefile` and `.github/workflows/`: local and CI checks.
 
-- Go module path: `github.com/ekline/libretry/go` (resolved).
-- Rust crate name: `libretry` (resolved).
-- GitHub organization/location: `github.com/ekline/libretry` (resolved; repository rename pending).
-- Release tags: `go/vX.Y.Z` and `rust/vX.Y.Z` independently; both versions track the same SPEC version.
+Release tags are `go/vX.Y.Z` and `rust/vX.Y.Z`, independently versioned
+against the same specification.
 
 ## 3. License
 
-MIT, with the standard header included in each source file per language convention.
+MIT. Source files carry a copyright notice and SPDX identifier.
 
 ## 4. Types
 
-The library exposes three plain-data types and one trait/interface. All types are immutable and copyable.
+`Params`, `State` and `Step` are copyable values. The fields below use Go
+names; Rust uses the corresponding `snake_case` names.
 
 ### 4.1 Params
 
-Describes the retransmission schedule. Immutable once constructed; pass a new `Params` to `compute` to re-key (e.g., when a server advertises a new MRT).
+| Field | RFC name | Semantics |
+|---|---|---|
+| `InitialRT` | IRT | First base interval, not subject to `MaxInterval`. |
+| `MaxInterval` | MRT | Optional cap on subsequent doubled bases **before** jitter. |
+| `MaxRetries` | MRC | Maximum number of permitted retransmissions, excluding the initial send. |
+| `MaxDuration` | MRD | Maximum cumulative timeout budget, not wall-clock time. |
 
-| Field         | RFC name | Semantics                                                                                  |
-|---------------|----------|--------------------------------------------------------------------------------------------|
-| `InitialRT`   | IRT      | Nominal first retransmission timeout. Used as the base in the first `compute` call.        |
-| `MaxInterval` | MRT      | Upper bound on the pre-jitter base interval. Optional / unbounded.                         |
-| `MaxRetries`  | MRC      | Give up after this many retransmissions have been scheduled. Optional / unbounded.         |
-| `MaxDuration` | MRD      | Give up once cumulative scheduled elapsed time would exceed this. Optional / unbounded.    |
+Rust durations are `core::time::Duration`, counts are `u64`. Optional fields
+use `Option`; `None` means unbounded. `Some(Duration::ZERO)` is a real limit.
 
-Optionality:
-- **Rust**: optional fields are `Option<Duration>` / `Option<u64>`. `None` = unbounded. `State.retries` and `Params.max_retries` are `u64` (not `u32`) to match Go's `int`, which is effectively unbounded for this purpose on any real platform; both saturate rather than overflow (see §5.3).
-- **Go**: optional fields use zero-value sentinels. A zero `time.Duration` means unbounded for `MaxInterval` and `MaxDuration`. A negative `int` means unbounded for `MaxRetries` (`0` means "no retransmissions permitted").
+Go durations are `time.Duration`, counts are `int`. Nonpositive optional
+duration limits and negative retry limits mean unbounded. Both languages
+interpret an explicit retry limit of zero as permitting no retransmissions.
 
 ### 4.2 State
 
-History carried between `compute` calls. The zero value is the initial state; the caller passes it for the first call.
+Start with the zero value (`State::default()` in Rust). Callers can
+construct, save and restore it without hidden fields.
 
-| Field     | Semantics                                                                  |
-|-----------|----------------------------------------------------------------------------|
-| `Retries` | Number of retransmissions scheduled so far. `0` before the first call.     |
-| `LastRT`  | Most recently computed RT. `0` before the first call.                      |
-| `Elapsed` | Sum of all RTs scheduled so far. `0` before the first call.                |
+| Field | Semantics |
+|---|---|
+| `Retries` | Count of candidates evaluated, including a rejected candidate. |
+| `LastRT` | Most recently computed candidate timeout. |
+| `Elapsed` | Sum of candidate timeouts, not measured time. |
 
-Callers may construct and serialize `State` freely; it has no hidden invariants.
+`GiveUp` includes the **rejected** candidate in all three fields. Thus
+`Retries` can exceed the number of retransmissions actually scheduled and
+`Elapsed` can exceed the duration budget. Neither termination nor the
+position of the jitter source is stored in `State`.
+
+Go treats negative `InitialRT` and `LastRT` as zero before arithmetic.
+An externally supplied `Retries` or `Elapsed` retains its sign and is
+incremented as supplied. Only `Retries == 0` selects the initial base.
 
 ### 4.3 Step
 
-The return value of `compute`. Either a wait instruction or a terminal give-up signal; carries the updated state in both cases.
-
-- **Rust**: an enum with `Wait { rt: Duration, state: State }` and `GiveUp { reason: Termination, state: State }` variants.
-- **Go**: a struct with `RT time.Duration`, `Done bool`, `Reason Termination`, and `State State`. `RT` is meaningful only when `Done == false`. `Reason` is meaningful only when `Done == true`.
+- Rust: `Step::Wait { rt, state }` or `Step::GiveUp { reason, state }`;
+  `step.state()` extracts the state from either variant.
+- Go: `Step{RT, Done, Reason, State}`. Only `RT` is meaningful when
+  `Done == false`, only `Reason` when `Done == true`. `State` is always valid.
 
 ### 4.4 Termination
 
-Enum of give-up reasons:
-
-- `MaxRetries`
-- `MaxDuration`
-
-Future variants may be added in a minor release.
+Rust's non-exhaustive `Termination` has `MaxRetries` and `MaxDuration`.
+Go's `MaxRetriesExceeded` and `MaxDurationExceeded` format as `max_retries`
+and `max_duration`. More reasons may be added in a minor release.
 
 ### 4.5 JitterSource
 
-A trait/interface with a single method:
+`NextJitter() float64` / `next_jitter(&mut self) -> f64` supplies a fractional
+adjustment: `0.1` adds 10% of the base. Its distribution is caller policy.
 
-```
-NextJitter() -> f64
-```
-
-Returns the multiplier applied to the candidate base RT to produce the actual RT. For example, for DHCPv6 the source would yield uniform values in `[-0.1, +0.1]`. The library is agnostic to the distribution — bounds, shape, and bias are entirely the source's concern.
-
-Required built-in: **`FixedJitter`**, which replays a slice of values. Once exhausted, all subsequent calls repeat the last value forever (or `0.0`, if constructed with no values at all) rather than silently switching to unjittered behavior. Used for deterministic testing and conformance vector replay.
-
-Optional built-in: **`UniformJitter`**, which wraps a PRNG and returns uniform values in `[-factor, +factor]`.
-- **Rust**: behind the `rand` feature flag; depends on `rand_core::RngCore`.
-- **Go**: a separate type wrapping `*math/rand/v2.Rand`. Not behind a build tag — Go's stdlib makes the dependency free.
+- `FixedJitter` replays a list, then repeats its last sample forever. An
+  empty list always returns `0.0`. Go copies the input slice.
+- `UniformJitter` samples within `[-factor, +factor]` using a caller-supplied
+  PRNG. Use a finite nonnegative factor. Go accepts `*math/rand/v2.Rand`;
+  Rust's `rand` feature accepts `rand_core::RngCore` (0.6).
+- Functions and closures can serve as sources (§11.3).
 
 ## 5. Algorithm
 
-A single public function:
-
-```
-compute(params, prev, jitter) -> Step
-```
-
-The function is pure given a deterministic `JitterSource`. It performs the following steps in order.
+`compute(params, prev, jitter) -> Step` is deterministic given the input
+values and next jitter sample. It consumes **exactly one** draw per call,
+including calls that return `GiveUp`. It does not mutate `params` or `prev`.
 
 ### 5.1 Base interval selection
 
-```
+```text
 if prev.Retries == 0:
-    base = params.InitialRT
+    base = nonnegative(params.InitialRT)
 else:
-    candidate = prev.LastRT * 2     # saturating
-    if params.MaxInterval is bounded and candidate > params.MaxInterval:
-        base = params.MaxInterval
-    else:
-        base = candidate
+    base = saturating_multiply(nonnegative(prev.LastRT), 2)
+    if MaxInterval is bounded:
+        base = min(base, MaxInterval)
 ```
 
-The detection of "first call" uses `prev.Retries == 0` rather than `prev.LastRT == 0`, so that a caller resuming from a checkpointed state behaves correctly.
-
-The `2` is a fixed constant of this algorithm, not a tunable parameter: it comes directly from RFC 9915's `RT = 2*RTprev + jitter`, the same way DHCPv6's retransmission timing has always doubled (RFC 3315, RFC 8415 §15). Both implementations name it `scaleFactor` / `SCALE_FACTOR` -- deliberately generic names, not `doublingFactor`, in case a future major version needs to generalize it -- but deliberately do not expose it on `Params` today: doing so would turn this library from an implementation of one specific RFC 9915-shaped algorithm into a generic configurable-backoff library, which is out of scope -- the same reasoning §11.1 applies to protocol-specific `Params` presets.
+Doubling is fixed, not a configurable growth factor. An initial interval
+above `MaxInterval` is not reduced. A positive jitter sample can produce a
+timeout above `MaxInterval` even when the base was capped.
 
 ### 5.2 Jitter application
 
+```text
+j = jitter.NextJitter()
+if base == 0 or j == 0 or is_nan(j):
+    rt = base
+else:
+    b = binary64(base in integer nanoseconds)
+    adjustment = binary64(b * j)
+    candidate = binary64(b + adjustment)
+    rt = clamp(round_to_nearest_ns(candidate), 0, Duration.MAX)
 ```
-j  = jitter.NextJitter()
-rt = base + base * j
-```
 
-**Implementation note (binding):** the expression must be written exactly as `base + base * j`, not as `base * (1 + j)`. Floating-point addition and multiplication are not associative; conformance vectors are sensitive to evaluation order, and the two languages must produce bit-identical results when given the same inputs.
+The identity path preserves every nanosecond, even beyond the exact integer
+precision of binary64. It also handles `0 * ±Inf` without producing NaN.
+For positive bases, positive infinity saturates at the native duration
+maximum and negative infinity yields zero.
 
-If `rt < 0` (which requires `j < -1.0`), saturate to zero.
+Use IEEE 754 binary64, rounding each operation separately to nearest, ties
+to even. Do **not** fuse multiply and add or reassociate as `b * (1 + j)`.
+The final conversion to integer nanoseconds rounds nearest with half ties
+away from zero. Adding `0.5` and truncating unconditionally is not equivalent:
+it can increase an already integral odd value at or above 2^52 ns.
 
-If `rt` is NaN (only reachable via a non-finite `JitterSource`: a NaN jitter value directly, or a `0 * Inf` produced by an infinite jitter value when `base` is exactly zero), treat it as if jitter had been `0.0`, i.e. fall back to the unjittered `base`. A `JitterSource` is caller-supplied and this library cannot make it well-behaved, so `compute` must still return a well-formed `Step` rather than propagate NaN into `State`.
+For a normal sequence, once `rt` reaches zero, doubling it will always yield
+zero. Even changing `InitialRT` will not restart it. **A duration budget alone
+cannot guarantee termination.** Bound retries if zero waits are possible.
 
 ### 5.3 State update
 
-```
-new_state.Retries = prev.Retries + 1    # saturating
-new_state.LastRT  = rt
-new_state.Elapsed = prev.Elapsed + rt   # saturating add
+```text
+count = prev.Retries + 1
+total = prev.Elapsed + rt
+new_state = State(min(count, Count.MAX), rt, min(total, Duration.MAX))
 ```
 
-All Duration arithmetic is saturating. Overflow yields the maximum representable Duration; this is documented behavior and not an error. The `Retries` counter saturates the same way, at the maximum representable value for its type (Go's platform-word-sized `int`; Rust's `u64`), rather than wrapping or panicking -- reachable only after billions of calls per second for centuries, but a checkpointed `State` can be constructed with any value, so both implementations guard against it explicitly rather than relying on it being unreachable in practice.
+`count` and `total` above are mathematical sums. Only their stored
+representations saturate. Implementations may use checked operations or
+compare before addition. Go saturates at `math.MaxInt` and `math.MaxInt64`
+nanoseconds. Rust saturates at `u64::MAX` and the full `Duration::MAX`, not
+`u64::MAX` nanoseconds.
 
 ### 5.4 Termination check
 
-Evaluated against `new_state`, in order:
+Test the candidate totals from §5.3 **before saturation**, in this order:
 
-1. If `params.MaxRetries` is bounded and `new_state.Retries > params.MaxRetries`: return `GiveUp { MaxRetries, new_state }`.
-2. Else if `params.MaxDuration` is bounded and `new_state.Elapsed > params.MaxDuration`: return `GiveUp { MaxDuration, new_state }`.
-3. Else: return `Wait { rt, new_state }`.
+1. If `MaxRetries` is bounded and `count > MaxRetries`, give up for `MaxRetries`.
+2. Otherwise, if `MaxDuration` is bounded and `total > MaxDuration`, give up for `MaxDuration`.
+3. Otherwise wait for `rt`.
 
-Termination is evaluated against the new state, not the previous one. Consequences worth noting:
-
-- If `params.MaxRetries == 0`, the very first compute call returns `GiveUp { MaxRetries }`. The configuration "no retransmissions permitted" is expressible.
-- If a single first RT exceeds `params.MaxDuration`, the very first compute call returns `GiveUp { MaxDuration }`. This is a degenerate but well-defined case.
+All cases return `new_state`. Equality is permitted. An overflow exceeds
+even a limit set to the largest representable value. Unbounded limits never
+cause termination. With zero permitted retries, the first call gives up but
+still records candidate 1.
 
 ### 5.5 Re-keying
 
-To change any parameter mid-sequence — most commonly MRT in response to a server hint — the caller passes a new `Params` value to the next `compute` call. The library has no mutation API; new parameters take effect immediately on the next call. The `State` carries forward unchanged.
+Pass new parameters to the next calculation without resetting `State`.
+A lower interval cap applies immediately to the next doubled base. Limits
+apply to the entire carried-forward history, not just the new phase.
 
 ## 6. Caller pattern
 
-The reference caller pattern is a do-while-style loop:
-
-```
+```text
 transmit(message)
-state = State{}             // zero value
+state = zero_state
 loop:
     step = compute(params, state, jitter)
-    state = step.State
-    if step.Done:
-        break               // exhausted retries or budget
-    
-    schedule retransmit in step.RT
-    wait for response or timer
-    if response received:
-        break               // success
-    
+    state = step.state
+    if step is GiveUp: break
+    wait for a response, cancellation, or step.rt to expire
+    if response received or cancelled: break
     retransmit(message)
 ```
 
-Notes:
-
-- The compute call comes first in each loop iteration so that termination is detected before any retransmit is sent.
-- A response received after the timer expires (but while the next retransmit is in flight) is the caller's concern, not the calculator's.
-- If the caller learns a new MRT from a server response, it replaces `params` before the next iteration and continues.
+The caller decides whether to wait for a final response after the last
+permitted send. The library neither schedules that wait nor cancels I/O.
+See the [quick start](README.md#quick-start) for both languages.
 
 ## 7. Conformance test vectors
 
-A file under `testvectors/` is a JSON document with this schema:
+Both suites read every `testvectors/*.json` file following the
+[phase schema](testvectors/README.md#schema). Use integer milliseconds for
+input durations and compare **exact integer nanoseconds** for returned RT,
+`LastRT` and `Elapsed`. Compare the count, action and reason exactly too.
+Start each file with zero state, carry state across phases, and initialize a
+new `FixedJitter` per phase.
 
-```json
-{
-  "name": "string",
-  "description": "string",
-  "params": {
-    "initial_rt_ms":   <int>,
-    "max_interval_ms": <int | null>,
-    "max_retries":     <int | null>,
-    "max_duration_ms": <int | null>
-  },
-  "jitter": [<float>, ...],
-  "expected": [
-    {
-      "kind":        "wait" | "giveup",
-      "rt_ms":       <int>,           // present when kind == "wait"
-      "reason":      "max_retries" | "max_duration",   // present when kind == "giveup"
-      "retries":     <int>,
-      "last_rt_ms":  <int>,
-      "elapsed_ms":  <int>
-    }
-  ]
-}
-```
-
-Both implementations must produce the `expected` sequence exactly when fed `params` and a `FixedJitter` initialized with `jitter`. Comparison is exact (integer milliseconds). The conformance test in each language iterates all `*.json` files under `testvectors/` and runs each.
+The common domain uses finite binary64 jitter samples, nonnegative inputs,
+positive bounded duration limits, counts fitting a signed 32-bit integer,
+and durations and intermediate totals fitting signed 64-bit nanoseconds.
+Only require identical outputs where neither implementation encounters a
+different native bound. Native overflow, signed inputs and nonfinite jitter
+are additionally tested in each applicable language.
 
 ### 7.1 Required vectors
 
-At minimum, the following must be present:
-
-- **`dhcpv6_solicit.json`** — IRT=1000ms, MRT=3600000ms, MaxRetries=null, MaxDuration=null. Jitter from a uniform distribution in `[-0.1, +0.1]`, expressed as 16 fixed samples.
-- **`dhcpv6_request.json`** — IRT=1000ms, MRT=30000ms, MaxRetries=10, MaxDuration=null. Should terminate with `max_retries` on the 11th compute call.
-- **`mrc_zero.json`** — MaxRetries=0. First compute call returns `giveup` with reason `max_retries`.
-- **`mrd_exhaustion.json`** — MaxDuration set such that the sequence is cut off mid-flight by `max_duration`.
-- **`rekey.json`** — Two test vectors sharing a state shape, modeling a re-key. The implementation runs the first to a checkpoint state, swaps params, then runs the second from that state.
-- **`zero_jitter.json`** — All jitter values 0.0; deterministic doubling without randomness.
-- **`negative_saturation.json`** — A jitter value of `-1.5` driving RT to zero by saturation.
-- **`jitter_exhaustion_repeats_last.json`** — Fewer jitter values than steps; the last value must repeat forever once exhausted (§4.5), not fall back to `0.0`.
+- `dhcpv6_solicit` and `dhcpv6_request`: seeded jitter and a capped schedule.
+- `mrc_zero`, `mrd_exhaustion`, `budget_boundaries`: immediate rejection,
+  cumulative exhaustion, equality and simultaneous exhaustion.
+- `rekey` and `interval_cap`: history across phases, first-call bypass and
+  jitter after capping.
+- `zero_jitter`, `negative_saturation`, `jitter_exhaustion_repeats_last`:
+  doubling, persistent zero timeouts and source exhaustion.
+- `half_nanosecond` and `integral_nanoseconds`: separate floating-point
+  operations, half ties and large odd integers.
 
 ### 7.2 Vector generation
 
-A small script under `testvectors/generate.py` (or equivalent) seeds a portable PRNG (PCG or ChaCha8, **not** language stdlib defaults) and writes the JSON files. The script is checked in; the generated files are also checked in. Conformance does not depend on running the script — it depends only on consuming the JSON.
+`testvectors/generate.py` implements the common-domain reference using
+integer bookkeeping and a seeded portable PCG32 generator. Both the script
+and its JSON output are checked in. `make vectors-check` verifies them
+without writing. Running either language's tests does not require Python.
 
 ## 8. Per-language requirements
 
 ### 8.1 Rust
 
-- **Crate name**: `libretry` (resolved).
-- **MSRV**: Rust 1.70 or later.
-- **`no_std` + `alloc`** by default. `std` not required.
-- **Features**:
-  - default: none
-  - `rand`: enables `UniformJitter`; pulls in `rand_core`.
-  - `cli`: builds the `retry` binary (§13); pulls in `clap`. Affects only the binary target, not the library: a downstream `retry = "..."` library-only consumer never needs `clap`, since Cargo only resolves a dependency's binary targets (and their dependencies) when something actually asks to build them.
-- **Dependencies**: zero in default build. `rand_core` only behind `rand`; `clap` only behind `cli`, and only for the binary.
-- **Public API**: `Params`, `State`, `Step`, `Termination`, `JitterSource`, `FixedJitter`, `compute`. `UniformJitter` behind the `rand` feature. Additive convenience layer (§11): `Params::new`/`with_*`, `Sequence`. The `retry` CLI (§13) is not part of this API and is not covered by SemVer (§10).
-- **Lints**: `#![deny(missing_docs)]`, `#![forbid(unsafe_code)]`.
+- Rust 1.70 for the library, including `rand`. `no_std` + `alloc`, no default
+  dependencies. `#![deny(missing_docs)]` and `#![forbid(unsafe_code)]`.
+- Public API: `Params`, `State`, `Step`, `Termination`, `JitterSource`,
+  `FixedJitter`, `compute`, `Sequence`, plus `UniformJitter` under `rand`.
+- `cli` enables the `retry` binary and optional Clap dependency. The CLI
+  and test tooling may require newer Rust than the library (see README).
 
 ### 8.2 Go
 
-- **Module path**: `github.com/ekline/libretry/go` (resolved).
-- **Go version**: 1.22 or later.
-- **Dependencies**: none (`math/rand/v2` is stdlib).
-- **Package name**: `libretry`.
-- **Public API**: `Params`, `State`, `Step`, `Termination`, `JitterSource`, `FixedJitter`, `UniformJitter`, `Compute`. Additive convenience layer (§11): `NewParams`, `Option`, `With*`, `Sequence`, `JitterFunc`.
-- **Lints**: `go vet`, `gofmt`, `staticcheck` (clean).
+- Go 1.22+, standard library only.
+- Public API: `Params`, `State`, `Step`, `Termination`, `JitterSource`,
+  `FixedJitter`, `UniformJitter`, `Compute`, `Sequence`, `JitterFunc`,
+  constructors, `Option` and `With*` functions.
 
 ## 9. CI
 
-GitHub Actions, matrix build. Every step shells out to a target in the root `Makefile` rather than inlining commands in the workflow YAML, so local development (`make check`) and CI run the identical commands -- one copy of each, not two kept in sync by hand.
+The root `Makefile` owns the commands. `make check` runs `vectors-check`,
+`go-check` and `rust-check` using the installed toolchains. CI also runs
+`go-test` on Go 1.22 and `rust-lib-check` on Rust 1.70.
 
-- **Go job** (`make go-check`): `go vet ./...`, `gofmt -l .` (must produce no output), `staticcheck ./...`, `go test ./... -timeout 60s`.
-- **Rust job** (`make rust-check`): `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings` (default and `rand` features), `timeout 60 cargo test` (default and `rand` features).
-
-Both test steps are time-bounded (60s) so an accidental infinite loop in test code fails the job quickly instead of running until the platform's own job timeout. Go's `-timeout` flag is built into `go test`; Rust's stock test harness has no equivalent, so the Rust job wraps it with the standard `timeout` command instead of adding a test-runner dependency.
-
-Path filters (see §2's tree for what lives where):
-
-- Changes under `testvectors/` trigger both language jobs.
-- Changes under `go/` trigger only the Go job.
-- Changes under `rust/` trigger only the Rust job.
-- Changes to `SPEC.md`, `README.md`, `Makefile`, or workflow files trigger both jobs.
+- Go: formatting, vet, pinned Staticcheck and tests.
+- Rust: formatting, Clippy with warnings denied and tests with default,
+  `rand`, `cli` and combined features. Use the checked-in lockfile.
+- Bound ordinary test runs at 60 seconds.
+- Each language's workflow watches its own source tree and workflow file
+  (`go/` and `.github/workflows/go.yml` for Go, `rust/` and
+  `.github/workflows/rust.yml` for Rust). Both also watch `testvectors/`,
+  `SPEC.md`, `README.md` and `Makefile`.
 
 ## 10. SemVer
 
-Both crates/modules follow SemVer independently. The public API surface in §8 is the SemVer-protected contract. Behavioral guarantees in §5 (algorithm) are equally protected: any change that would alter conformance vector outputs is a major version change.
+The two releases follow SemVer independently. The public API (§8, §11) and
+algorithm (§5) are protected. Adding a termination reason or jitter source
+is minor. Renaming public fields, changing the `compute` signature, altering
+floating-point evaluation order, or changing specified conformance outputs
+requires a major release. The diagnostic CLI is not part of this contract.
 
-- Adding new `Termination` variants: minor.
-- Adding new built-in jitter sources: minor.
-- Renaming `Params`, `State`, or `Step` fields: major.
-- Changing the `compute` signature: major.
-- Changing floating-point evaluation order in §5.2: major.
+Compared with v0.1.0, this revision specifies exact zero/NaN identity,
+separate binary64 rounding, full native duration ranges, overflow-aware
+budgets and Go negative timeout handling. These affect boundary behavior;
+the original schedules retain their previous millisecond results. The JSON
+expectation fields now use `_ns` rather than `_ms`.
 
 ## 11. Convenience API (additive)
 
-Sections 4-5 define the required core: pure types plus a single `compute` function. Both implementations also ship a thin, additive ergonomic layer on top of that core. This layer is optional sugar -- everything it does, callers could do themselves with `Params`, `State`, and `compute` directly -- and is SemVer-minor, not part of the core algorithmic contract in §5 or §10's major-version triggers.
+### 11.1 Params construction
 
-### 11.1 `Params` construction
+Both constructors leave all limits unbounded by default. Rust uses
+`Params::new(initial_rt)` and consuming `with_max_interval`, `with_max_retries`
+and `with_max_duration` builders. Go uses `NewParams(initialRT, opts...)`
+with `WithMaxInterval`, `WithMaxRetries` and `WithMaxDuration`. In particular,
+Go's `Params{}` literal permits **zero** retries, unlike `NewParams`.
+Protocol-specific presets belong outside the library.
 
-Direct struct literals remain valid in both languages, but the zero-value `Params{}` in Go is a footgun: its zero `MaxRetries` means "no retransmissions permitted," not "unbounded." Both languages provide a constructor that defaults every optional field to unbounded instead:
+### 11.2 Sequence: a stateful driver
 
-- **Rust**: `Params::new(initial_rt)` returns `Params` with `max_interval`/`max_retries`/`max_duration` all `None`. Chainable `with_max_interval`, `with_max_retries`, and `with_max_duration` methods consume and return `Self`:
+`Sequence` threads state through §5 without scheduling or I/O:
 
-  ```
-  Params::new(Duration::from_secs(1))
-      .with_max_interval(Duration::from_secs(30))
-      .with_max_retries(10)
-  ```
+- Rust: `Sequence::new(params, jitter)` implements `Iterator<Item = Duration>`
+  and `FusedIterator`. Use `reason()`, `state()` and `set_params(params)`.
+- Go: `NewSequence(params, jitter)` returns a scanner-style `*Sequence`.
+  `Next()` reports whether to wait; read `RT()` only after a true result.
+  Use `Reason() (Termination, bool)`, `State()` and `SetParams(params)`.
 
-- **Go**: `NewParams(initialRT, opts ...Option) Params` defaults `MaxRetries` to unbounded (`-1`) and applies functional options:
+The first `None`/`false` records the rejected candidate and reason.
+Subsequent calls do not draw jitter or change state, even after re-keying.
+Stopping iteration early does not set a give-up reason.
 
-  ```
-  libretry.NewParams(time.Second,
-      libretry.WithMaxInterval(30*time.Second),
-      libretry.WithMaxRetries(10),
-  )
-  ```
+Use `Sequence::from_state(params, state, jitter)` or
+`NewSequenceFromState(params, state, jitter)` to start an **active** sequence
+from a checkpoint. To continue exactly, save a nonterminal state and restore
+the jitter source separately at its next sample.
 
-  `Option`, `WithMaxInterval`, `WithMaxRetries`, and `WithMaxDuration` are the exported pieces.
+### 11.3 Closures as JitterSource
 
-This constructor deliberately stays generic rather than growing protocol-specific presets (e.g. a hypothetical `Params::dhcpv6_solicit()`): that's a different crate's job to layer on top, not this one's.
-
-### 11.2 `Sequence`: a stateful driver
-
-`Sequence` threads `State` between `compute` calls so callers don't have to manage it by hand. It performs no I/O, scheduling, or sleeping -- it only replaces the manual state-threading in §6's caller pattern, which can be rewritten as:
-
-- **Rust**: `Sequence<J>` implements `Iterator<Item = Duration>`. `Sequence::new(params, jitter)` constructs one; `.reason() -> Option<Termination>` reports why iteration stopped; `.state() -> State` and `.set_params(params)` (re-keying, §5.5) round out the type.
-
-  ```
-  let mut seq = Sequence::new(params, jitter);
-  transmit(&msg);
-  for rt in &mut seq {
-      sleep(rt);
-      if got_response() { break; }
-      retransmit(&msg);
-  }
-  if let Some(reason) = seq.reason() { /* ... */ }
-  ```
-
-- **Go**: `*Sequence` follows the `bufio.Scanner` shape. `NewSequence(params, jitter) *Sequence` constructs one; `Next() bool` advances it; `RT() time.Duration` and `Reason() (Termination, bool)` are the accessors; `State() State` and `SetParams(params)` round it out.
-
-  ```
-  seq := libretry.NewSequence(params, jitter)
-  transmit(msg)
-  for seq.Next() {
-      time.Sleep(seq.RT())
-      if gotResponse() { break }
-      retransmit(msg)
-  }
-  if reason, gaveUp := seq.Reason(); gaveUp { /* ... */ }
-  ```
-
-This is the only concession to mutation-style convenience: `compute` itself never gains a `&mut State`-updating overload. The immutable return-the-new-state pattern remains the sole low-level API; `Sequence` is where the ergonomic state-threading lives, layered on top of `compute` rather than baked into it.
-
-### 11.3 Closures as `JitterSource`
-
-Both languages let a plain function act as a `JitterSource` without a named wrapper type:
-
-- **Rust**: a blanket `impl<F: FnMut() -> f64> JitterSource for F` means any `FnMut() -> f64` closure (or function item) can be passed anywhere a `JitterSource` is expected, e.g. `compute(&params, state, &mut || rng.gen_range(-0.1..0.1))`.
-- **Go**: `JitterFunc func() float64` implements `JitterSource` via a method on the function type, mirroring `http.HandlerFunc`: `libretry.JitterFunc(func() float64 { return rng.Float64()*0.2 - 0.1 })`.
+Rust implements `JitterSource` for `FnMut() -> f64`. Go adapts a function
+with `JitterFunc(func() float64 { ... })`.
 
 ## 12. Property-based and fuzz testing
 
-The shared conformance vectors (§7) check specific, hand-picked sequences. They do not explore the input space broadly, and bounds-checking review found real bugs (integer overflow, NaN propagation, a float-rounding hole at the edge of `int64`) that only showed up once specific extreme values were tried. Both implementations therefore also test properties that must hold for *any* input, not just the chosen vectors:
-
-- `compute` never panics, for any `Params` / `State` / jitter value combination.
-- `State.elapsed` never decreases from one call to the next.
-- `State.retries` increases by exactly 1 per call, or stays saturated at the maximum representable value for its type once reached (never wraps, never panics) -- see §5.3.
-- The termination decision (`Wait` / `GiveUp(MaxRetries)` / `GiveUp(MaxDuration)`) always matches §5.4's order exactly, for the resulting state.
-- A `NaN` jitter value always produces the same result as a `0.0` jitter value (§5.2).
+For any parameters and state with a functioning jitter source, calculation
+must not panic. Elapsed time never decreases; retry counts increment or
+saturate; the candidate appears in the returned state; termination follows
+§5.4 even at numeric limits; NaN jitter is equivalent to zero jitter.
 
 ### 12.1 Go
 
-`go/fuzz_test.go` uses Go's built-in fuzzing (`testing.F`, stdlib since Go 1.18; no new dependency). `go test ./...` (including in CI) runs only the seed corpus -- the hand-found edge cases plus a routine case -- as ordinary test cases. Extended, mutation-guided fuzzing is a local, opt-in activity:
-
-```sh
-go test -fuzz=FuzzCompute -fuzztime=30s ./go
-```
-
-Any input the fuzzer finds that fails an invariant is saved under `go/testdata/fuzz/FuzzCompute/`; such files are checked in and thereafter run automatically as regression cases by plain `go test`.
+`go/fuzz_test.go` runs the seed corpus in ordinary tests. `make go-fuzz`
+runs mutation-guided fuzzing for 30 seconds. Check discovered regressions
+into `go/testdata/fuzz/FuzzCompute/`.
 
 ### 12.2 Rust
 
-`rust/tests/properties.rs` uses `proptest` (dev-dependency only; does not affect the published crate's dependency graph). `cargo test` (including in CI) runs each property against its default number of random cases (256) every time, with a fresh seed -- this is ordinary property-based testing, not coverage-guided fuzzing, so no separate "fuzzing mode" is needed. For a deeper local search:
-
-```sh
-PROPTEST_CASES=100000 cargo test --test properties
-```
-
-Any failure is shrunk to a minimal reproducing case and saved under `rust/tests/regressions/`, replayed automatically on subsequent runs.
+`rust/tests/properties.rs` uses `proptest` to sample full-range durations,
+boundaries and arbitrary jitter. It also checks sequence parity with direct
+calls. `make rust-proptest-deep` runs 100,000 cases per property.
 
 ## 13. Command-line utility (`retry`)
 
-A small, Rust-only `retry` binary (`rust/src/main.rs`), in the spirit of `seq`: given a `Params` configuration on the command line, it prints the sequence of computed retransmission timeouts, one per line, for manual inspection or piping into other tools.
+The optional Rust CLI prints computed timeouts, one per line. See
+`retry --help` for the interface. Default output is truncated whole
+milliseconds; `-H` uses Rust duration debug formatting. `--jitter` accepts
+comma-separated samples, including a leading negative value. `-n` bounds
+output (default 20); zero produces no output and consumes no candidates.
+The CLI stops at the count without probing for a later termination reason.
 
-- **Not part of the library's public API and not covered by SemVer (§10).** It exists for manual inspection and documentation, the same purpose originally sketched (as `cmd/retry-trace` or `examples/trace.rs`) before this spec's open design questions were all settled.
-- **Go-less by design.** Only Rust ships this; there is no `go/cmd/retry-trace` equivalent. Nothing about the CLI is algorithm-specific enough to need cross-language parity or conformance-vector coverage -- it is a thin, disposable presentation layer over `Sequence`.
-- **Built only with `--features cli`** (pulls in `clap`), so the default build and any library-only consumer stay dependency-free (§8.1).
-- **Named `retry`, not `libretry`.** The binary's name is independent of the crate's: unlike crate names, binary names aren't globally namespaced, so there was no naming conflict to resolve, and `retry` is simply the better command name (`libretry 1000 ...` reads oddly for something you type, not `use`).
-- **Interface**: `retry <INITIAL_RT_MS> [OPTIONS]`, with `--max-interval-ms`, `--max-retries`, `--max-duration-ms` mapping directly to `Params`, `--jitter F,F,...` supplying a `FixedJitter` (repeating the last value forever once exhausted, per §4.5), `-n/--count` capping output for unbounded schedules (default 20), and `-H/--human` switching from plain-milliseconds to `Duration`'s human-readable `Debug` format. Run `retry --help` for the full, authoritative list -- this SPEC does not duplicate it field-by-field.
-- **Output discipline, matching `seq`**: stdout carries only the computed values, one per line (milliseconds by default), so the output is pipeable; a give-up reason, if the schedule ends that way, is a single line on stderr, not stdout. A downstream reader closing the pipe early (e.g. `retry 1000 | head -3`) exits cleanly rather than reporting a broken-pipe error.
-- **Tests**: `rust/tests/cli.rs` (gated by `#[cfg(feature = "cli")]`, mirroring how `tests/uniform_jitter.rs` gates on `rand`) runs the built binary via `std::process::Command` and checks its output.
+Only values go to stdout. A give-up reason goes to stderr. An early pipe
+close exits successfully. `rust/tests/cli.rs` exercises the binary with the
+`cli` feature enabled.

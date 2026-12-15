@@ -3,6 +3,7 @@
 
 //! The [`Sequence`] convenience driver.
 
+use core::iter::FusedIterator;
 use core::time::Duration;
 
 use crate::{compute, JitterSource, Params, State, Step, Termination};
@@ -14,18 +15,16 @@ use crate::{compute, JitterSource, Params, State, Step, Termination};
 ///
 /// ```
 /// # use core::time::Duration;
-/// # use libretry::{FixedJitter, Params, Sequence};
+/// # use libretry::{Params, Sequence};
 /// # fn transmit(_msg: &str) {}
-/// # fn sleep(_d: Duration) {}
-/// # fn got_response() -> bool { true }
+/// # fn wait_for_response(_timeout: Duration) -> bool { true }
 /// # fn retransmit(_msg: &str) {}
 /// let params = Params::new(Duration::from_secs(1)).with_max_retries(5);
-/// let mut seq = Sequence::new(params, FixedJitter::new(vec![0.0; 6]));
+/// let mut seq = Sequence::new(params, || 0.0);
 ///
 /// transmit("hello");
-/// for rt in &mut seq {
-///     sleep(rt);
-///     if got_response() {
+/// for timeout in &mut seq {
+///     if wait_for_response(timeout) {
 ///         break;
 ///     }
 ///     retransmit("hello");
@@ -35,10 +34,10 @@ use crate::{compute, JitterSource, Params, State, Step, Termination};
 /// }
 /// ```
 ///
-/// `Sequence` implements [`Iterator<Item = Duration>`](Iterator): each
-/// [`next`](Iterator::next) call is one [`compute`] call, yielding `Some(rt)`
-/// to wait and retransmit, or `None` once the schedule has given up (see
-/// [`reason`](Sequence::reason)).
+/// Each [`next`](Iterator::next) calls [`compute`] once until it gives up.
+/// The first `None` consumes jitter and records the rejected candidate and
+/// [`reason`](Sequence::reason). Later calls return `None` without consuming
+/// jitter or changing state.
 pub struct Sequence<J> {
     params: Params,
     state: State,
@@ -50,15 +49,22 @@ impl<J: JitterSource> Sequence<J> {
     /// Returns a `Sequence` starting from the zero [`State`], ready for
     /// its first [`next`](Iterator::next) call.
     pub fn new(params: Params, jitter: J) -> Self {
+        Self::from_state(params, State::default(), jitter)
+    }
+
+    /// Starts an active sequence from a checkpoint. [`State`] records neither
+    /// termination nor the position of the jitter source. To resume the same
+    /// schedule, supply `jitter` positioned at the next value to consume.
+    pub fn from_state(params: Params, state: State, jitter: J) -> Self {
         Self {
             params,
-            state: State::default(),
+            state,
             jitter,
             reason: None,
         }
     }
 
-    /// The current [`State`], reflecting every completed step so far.
+    /// The current [`State`], including the rejected candidate after give-up.
     pub fn state(&self) -> State {
         self.state
     }
@@ -85,16 +91,16 @@ impl<J: JitterSource> Iterator for Sequence<J> {
         if self.reason.is_some() {
             return None;
         }
-        match compute(&self.params, self.state, &mut self.jitter) {
-            Step::Wait { rt, state } => {
-                self.state = state;
-                Some(rt)
-            }
-            Step::GiveUp { reason, state } => {
-                self.state = state;
+        let step = compute(&self.params, self.state, &mut self.jitter);
+        self.state = step.state();
+        match step {
+            Step::Wait { rt, .. } => Some(rt),
+            Step::GiveUp { reason, .. } => {
                 self.reason = Some(reason);
                 None
             }
         }
     }
 }
+
+impl<J: JitterSource> FusedIterator for Sequence<J> {}

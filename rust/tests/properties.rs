@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Erik Kline
 // SPDX-License-Identifier: MIT
 
-//! Property-based tests for `compute`, checking invariants that should
-//! hold for any input -- not just the hand-picked cases in `tests/basics.rs`
-//! and the shared conformance vectors.
+//! Property-based tests for `compute` and `Sequence`.
 //!
 //! Run `PROPTEST_CASES=100000 cargo test --test properties` locally for a
 //! deeper search than CI's default (256 cases per property).
@@ -13,117 +11,127 @@ use core::time::Duration;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
-use libretry::{compute, Params, State, Step, Termination};
+use libretry::{compute, FixedJitter, Params, Sequence, State, Step, Termination};
 
-/// Durations up to `u64::MAX` nanoseconds (~584 years), the range in
-/// which this library's jitter arithmetic is exact; see SPEC.md §5.1's
-/// note on why durations beyond that are a documented (not fuzzed)
-/// precision limit of `f64` itself, not something this library can fix.
 fn duration_strategy() -> impl Strategy<Value = Duration> {
-    any::<u64>().prop_map(Duration::from_nanos)
+    prop_oneof![
+        4 => (any::<u64>(), 0..1_000_000_000u32).prop_map(|(s, ns)| Duration::new(s, ns)),
+        2 => any::<u64>().prop_map(Duration::from_nanos),
+        1 => Just(Duration::ZERO),
+        1 => Just(Duration::MAX),
+    ]
 }
 
-fn opt_duration_strategy() -> impl Strategy<Value = Option<Duration>> {
-    prop_oneof![Just(None), duration_strategy().prop_map(Some)]
+fn retries_strategy() -> impl Strategy<Value = u64> {
+    prop_oneof![any::<u64>(), Just(0), Just(u64::MAX)]
 }
 
-fn opt_u64_strategy() -> impl Strategy<Value = Option<u64>> {
-    prop_oneof![Just(None), any::<u64>().prop_map(Some)]
-}
-
-/// Jitter values: a typical-ish range weighted most common, plus the
-/// specific non-finite values that historically broke things, plus fully
-/// arbitrary bit patterns for good measure.
 fn jitter_strategy() -> impl Strategy<Value = f64> {
     prop_oneof![
-        6 => -10.0..10.0f64,
+        6 => -1.5..1.5f64,
+        1 => Just(0.0),
         1 => Just(f64::NAN),
         1 => Just(f64::INFINITY),
         1 => Just(f64::NEG_INFINITY),
-        1 => any::<f64>(),
+        1 => any::<u64>().prop_map(f64::from_bits),
     ]
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_failure_persistence(
-        // Default failure persistence looks for a sibling `src/` to mirror
-        // a path under, which doesn't exist for a `tests/` integration
-        // test; store any regressions next to this file instead.
         FileFailurePersistence::WithSource("regressions"),
     ))]
 
-    /// `compute` must never panic for any input, `Elapsed` must never
-    /// decrease, `Retries` must increase by exactly 1 (or stay saturated
-    /// at `u64::MAX`), and the termination decision must match SPEC.md
-    /// §5.4's order exactly.
     #[test]
-    fn compute_never_panics_and_upholds_invariants(
+    fn candidate_state_saturates_but_budget_checks_do_not(
         initial_rt in duration_strategy(),
-        max_interval in opt_duration_strategy(),
-        max_retries in opt_u64_strategy(),
-        max_duration in opt_duration_strategy(),
-        prev_retries in any::<u64>(),
-        prev_last_rt in duration_strategy(),
-        prev_elapsed in duration_strategy(),
+        max_interval in prop::option::of(duration_strategy()),
+        max_retries in prop::option::of(retries_strategy()),
+        max_duration in prop::option::of(duration_strategy()),
+        retries in retries_strategy(),
+        last_rt in duration_strategy(),
+        elapsed in duration_strategy(),
         jitter in jitter_strategy(),
     ) {
         let params = Params { initial_rt, max_interval, max_retries, max_duration };
-        let prev = State { retries: prev_retries, last_rt: prev_last_rt, elapsed: prev_elapsed };
-
+        let prev = State { retries, last_rt, elapsed };
         let step = compute(&params, prev, &mut || jitter);
         let state = step.state();
 
-        prop_assert!(
-            state.elapsed >= prev.elapsed,
-            "Elapsed decreased: {:?} -> {:?}",
-            prev.elapsed,
-            state.elapsed
-        );
-
-        if prev.retries == u64::MAX {
-            prop_assert_eq!(state.retries, u64::MAX, "Retries at u64::MAX should stay saturated");
+        // Both mathematical totals fit in u128, even if neither fits in State.
+        let count = u128::from(retries) + 1;
+        let total = elapsed.as_nanos() + state.last_rt.as_nanos();
+        prop_assert_eq!(state.retries, retries.saturating_add(1));
+        prop_assert_eq!(state.elapsed.as_nanos(), total.min(Duration::MAX.as_nanos()));
+        let expected = if max_retries.is_some_and(|n| count > u128::from(n)) {
+            Step::GiveUp { reason: Termination::MaxRetries, state }
+        } else if max_duration.is_some_and(|d| total > d.as_nanos()) {
+            Step::GiveUp { reason: Termination::MaxDuration, state }
         } else {
-            prop_assert_eq!(state.retries, prev.retries + 1);
-        }
+            Step::Wait { rt: state.last_rt, state }
+        };
+        prop_assert_eq!(step, expected);
+    }
 
-        let want_max_retries = max_retries.is_some_and(|mr| state.retries > mr);
-        let want_max_duration =
-            !want_max_retries && max_duration.is_some_and(|md| state.elapsed > md);
-
-        match (&step, want_max_retries, want_max_duration) {
-            (Step::GiveUp { reason, .. }, true, _) => {
-                prop_assert_eq!(*reason, Termination::MaxRetries);
-            }
-            (Step::GiveUp { reason, .. }, false, true) => {
-                prop_assert_eq!(*reason, Termination::MaxDuration);
-            }
-            (Step::Wait { .. }, false, false) => {}
-            (other, want_mr, want_md) => {
-                prop_assert!(
-                    false,
-                    "unexpected step {:?} (want_max_retries={}, want_max_duration={})",
-                    other,
-                    want_mr,
-                    want_md
-                );
-            }
+    #[test]
+    fn zero_and_nan_preserve_the_exact_base(
+        initial_rt in duration_strategy(),
+        max_interval in prop::option::of(duration_strategy()),
+        retries in retries_strategy(),
+        last_rt in duration_strategy(),
+    ) {
+        let params = Params { max_interval, ..Params::new(initial_rt) };
+        let prev = State { retries, last_rt, ..State::default() };
+        let base = if retries == 0 {
+            initial_rt.as_nanos()
+        } else {
+            (2 * last_rt.as_nanos()).min(max_interval.unwrap_or(Duration::MAX).as_nanos())
+        };
+        for j in [0.0, -0.0, f64::NAN] {
+            let step = compute(&params, prev, &mut || j);
+            prop_assert_eq!(step.state().last_rt.as_nanos(), base);
         }
     }
 
-    /// NaN jitter must behave exactly like 0.0 jitter (SPEC.md §5.2),
-    /// regardless of the rest of the input.
     #[test]
-    fn nan_jitter_equals_zero_jitter(
-        initial_rt in duration_strategy(),
-        prev_retries in any::<u64>(),
-        prev_last_rt in duration_strategy(),
-        prev_elapsed in duration_strategy(),
-    ) {
-        let params = Params::new(initial_rt);
-        let prev = State { retries: prev_retries, last_rt: prev_last_rt, elapsed: prev_elapsed };
+    fn jitter_matches_std_rounding(base in duration_strategy(), j in jitter_strategy()) {
+        let step = compute(&Params::new(base), State::default(), &mut || j);
+        let nanos = base.as_nanos();
+        let expected = if j == 0.0 || j.is_nan() || base.is_zero() {
+            nanos
+        } else {
+            let b = nanos as f64;
+            ((b + b * j).round() as u128).min(Duration::MAX.as_nanos())
+        };
+        prop_assert_eq!(step.state().last_rt.as_nanos(), expected);
+    }
 
-        let nan_step = compute(&params, prev, &mut || f64::NAN);
-        let zero_step = compute(&params, prev, &mut || 0.0);
-        prop_assert_eq!(nan_step, zero_step);
+    #[test]
+    fn sequence_matches_compute_through_give_up(
+        initial_rt in duration_strategy(),
+        max_interval in prop::option::of(duration_strategy()),
+        max_duration in prop::option::of(duration_strategy()),
+        limit in 0..=16u64,
+        values in prop::collection::vec(jitter_strategy(), 0..=16),
+    ) {
+        let params = Params { initial_rt, max_interval, max_duration, max_retries: Some(limit) };
+        let mut jitter = FixedJitter::new(values);
+        let mut seq = Sequence::new(params, jitter.clone());
+        let mut state = State::default();
+        for _ in 0..=limit {
+            let step = compute(&params, state, &mut jitter);
+            state = step.state();
+            let (timeout, reason) = match step {
+                Step::Wait { rt, .. } => (Some(rt), None),
+                Step::GiveUp { reason, .. } => (None, Some(reason)),
+            };
+            prop_assert_eq!(seq.next(), timeout);
+            prop_assert_eq!(seq.state(), state);
+            prop_assert_eq!(seq.reason(), reason);
+            if reason.is_some() {
+                break;
+            }
+        }
+        prop_assert!(seq.reason().is_some());
     }
 }

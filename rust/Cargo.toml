@@ -3,7 +3,7 @@ name = "libretry"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.70"
-description = "A pure, sans-I/O retransmission backoff calculator (RFC 9915 section 15 shaped), generic over protocol."
+description = "A protocol-independent, sans-I/O retransmission backoff calculator (RFC 9915 section 15 shaped)."
 license = "MIT"
 homepage = "https://github.com/ekline/libretry"
 repository = "https://github.com/ekline/libretry"
@@ -37,6 +37,7 @@ clap = { version = "4", optional = true, features = ["derive"] }
 # graph, so this does not affect SPEC.md's "zero dependencies in default
 # build" requirement for library consumers.
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Parse jitter as the same nearest binary64 value as Python and Go.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # Property-based tests for `compute` (tests/properties.rs).
 proptest = "1"
