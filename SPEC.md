@@ -264,17 +264,17 @@ The root `Makefile` owns the commands. `make check` runs `vectors-check`,
 
 ## 10. SemVer
 
-The two releases follow SemVer independently. The public API (§8, §11) and
-algorithm (§5) are protected. Adding a termination reason or jitter source
-is minor. Renaming public fields, changing the `compute` signature, altering
-floating-point evaluation order, or changing specified conformance outputs
-requires a major release. The diagnostic CLI is not part of this contract.
+Go and Rust are versioned independently. Compatibility covers the public
+API (§8, §11) and algorithm (§5), not the diagnostic CLI. Breaking changes
+include renaming public fields, changing the `compute` signature, altering
+floating-point evaluation order or changing specified conformance outputs.
 
-Compared with v0.1.0, this revision specifies exact zero/NaN identity,
-separate binary64 rounding, full native duration ranges, overflow-aware
-budgets and Go negative timeout handling. These affect boundary behavior;
-the original schedules retain their previous millisecond results. The JSON
-expectation fields now use `_ns` rather than `_ms`.
+- Before 1.0, each `0.x` line is a compatibility boundary. Breaking changes
+  require a new minor version (for example, `0.1.0` to `0.2.0`). Patch
+  releases within a line must remain compatible.
+- From 1.0 onward, breaking changes require a major version bump.
+- Backward-compatible additions, such as a new termination reason or jitter
+  source, use a minor version bump.
 
 ## 11. Convenience API (additive)
 

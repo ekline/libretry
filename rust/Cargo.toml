@@ -1,6 +1,6 @@
 [package]
 name = "libretry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.70"
 description = "A protocol-independent, sans-I/O retransmission backoff calculator (RFC 9915 section 15 shaped)."
@@ -14,9 +14,7 @@ categories = ["algorithms", "no-std"]
 [[bin]]
 name = "retry"
 path = "src/main.rs"
-# Keeps the library's default build (and any downstream `libretry = "0.1"`
-# library-only consumer) free of the CLI's dependencies: this target,
-# and clap below, are only pulled in when --features cli is requested.
+# Keep the binary and its Clap dependency out of default library builds.
 required-features = ["cli"]
 
 [features]
